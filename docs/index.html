@@ -1,0 +1,843 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NetBork — Ultrafast Portable Networking Suite &amp; Graphical Documentation</title>
+  <meta name="description" content="NetBork is an ultrafast standalone portable Rust executable combining HTTP/HTTPS, WebDAV, FTP, Windowed TFTP, DNS, Zero-Alloc DHCPv4/ProxyDHCP, and Universal Linux & Windows NetBoot with an embedded React Web UI." />
+  <meta property="og:title" content="NetBork — Ultrafast Portable All-in-One Networking Suite" />
+  <meta property="og:description" content="5.2M DHCP offers/sec · HTTP/WebDAV/FTP/TFTP · DNS + Sinkhole · Linux & Windows NetBoot · One ~8.6 MB Rust binary with embedded Web UI." />
+  <meta property="og:type" content="website" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- Sticky Topbar -->
+  <header class="topbar">
+    <div style="display:flex;align-items:center;gap:0.75rem;">
+      <button id="menu-toggle" class="btn menu-toggle" aria-label="Toggle Menu">☰ Docs</button>
+      <a href="#overview" class="brand">
+        <span class="brand-icon">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+        </span>
+        NetBork
+        <span class="brand-badge">v1.0.0</span>
+      </a>
+    </div>
+    <div class="top-actions">
+      <div class="search-wrap">
+        <input id="doc-search" class="search-input" type="search" placeholder="Search docs... (Ctrl+K)" />
+      </div>
+      <a href="https://github.com/TinToSer/NeTBork" target="_blank" rel="noreferrer" class="btn">
+        ★ Star on GitHub
+      </a>
+      <a href="https://github.com/TinToSer/NeTBork/releases" target="_blank" rel="noreferrer" class="btn btn-primary">
+        Download Binary
+      </a>
+    </div>
+  </header>
+
+  <div class="layout">
+    <!-- Left Documentation TOC Sidebar -->
+    <aside id="sidebar" class="sidebar">
+      <div class="toc-group">
+        <div class="toc-heading">Getting Started</div>
+        <a class="toc-link active" href="#overview">Overview &amp; Benchmarks</a>
+        <a class="toc-link" href="#comparison">Why NetBork? Comparison</a>
+        <a class="toc-link" href="#architecture">System Architecture (SVG)</a>
+        <a class="toc-link" href="#quickstart">Quick Start &amp; Install</a>
+      </div>
+      <div class="toc-group">
+        <div class="toc-heading">Protocol Engines</div>
+        <a class="toc-link" href="#file-servers">HTTP/S, WebDAV, FTP &amp; TFTP</a>
+        <a class="toc-link" href="#dhcp">Ultrafast DHCPv4 &amp; ProxyDHCP</a>
+        <a class="toc-link" href="#netboot">Linux &amp; Windows NetBoot</a>
+        <a class="toc-link" href="#dns">DNS Server &amp; Auto-DHCP DNS</a>
+        <a class="toc-link" href="#webui">Embedded Web Dashboard</a>
+      </div>
+      <div class="toc-group">
+        <div class="toc-heading">Reference &amp; Operations</div>
+        <a class="toc-link" href="#cli-config">CLI Flags &amp; netbork.toml</a>
+        <a class="toc-link" href="#api-reference">REST API &amp; WebSocket Ref</a>
+        <a class="toc-link" href="#firewall">Firewall &amp; Troubleshooting</a>
+      </div>
+    </aside>
+
+    <!-- Main Exhaustive Documentation Body -->
+    <main class="content">
+      <!-- HERO / OVERVIEW -->
+      <section id="overview">
+        <img src="assets/banner.svg" alt="NetBork Hero Banner" class="hero-banner" />
+        <h1>One Portable Binary. <span class="gradient-text">Every Core Network Server.</span></h1>
+        <p class="lead">
+          <strong>NetBork</strong> replaces an entire rack of fragile daemons—HTTP/HTTPS, WebDAV, FTP, Windowed TFTP, DNS, DHCPv4/ProxyDHCP, and Universal Linux &amp; Windows NetBoot—with one ~8.6 MB zero-dependency Rust executable featuring an embedded 60 FPS NOC Web UI.
+        </p>
+
+        <div class="hero-cta">
+          <a href="https://github.com/TinToSer/NeTBork/releases" target="_blank" rel="noreferrer" class="btn btn-primary">
+            ⬇ Download Portable Executable
+          </a>
+          <a href="#netboot" class="btn btn-ghost">Linux &amp; Windows NetBoot Guide →</a>
+          <a href="#dhcp" class="btn">5.2M/s DHCP Internals</a>
+          <a href="https://github.com/TinToSer/NeTBork" target="_blank" rel="noreferrer" class="btn">GitHub Source</a>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-val" style="color:#67e8f9">5,236,425/s</div>
+            <div class="kpi-lbl">Zero-Alloc DHCP Core Speed (~191 ns)</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-val" style="color:#6ee7b7">78.9 µs</div>
+            <div class="kpi-lbl">Live UDP DISCOVER → OFFER p50 RTT</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-val" style="color:#fcd34d">~8.6 MB</div>
+            <div class="kpi-lbl">Single Portable Exe + Embedded Web UI</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-val" style="color:#d8b4fe">7 Engines</div>
+            <div class="kpi-lbl">HTTP/S · DAV · FTP · TFTP · DNS · DHCP · PXE</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- WHY NETBORK COMPARISON -->
+      <section id="comparison">
+        <h2>Why NetBork?</h2>
+        <p class="lead">Stop wiring together five different legacy utilities with conflicting config files, DLL dependencies, and zero visibility. Drop <code>netbork</code> onto a USB stick or jump host and launch your entire lab in two seconds.</p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Capability</th>
+                <th>⚡ NetBork</th>
+                <th>dnsmasq</th>
+                <th>tftpd64</th>
+                <th>iVentoy</th>
+                <th>Nginx + FileZilla</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Single Portable Binary (Win/Linux/macOS)</strong></td>
+                <td><span class="pill pill-emerald">Yes (~8.6 MB)</span></td>
+                <td>Linux only</td>
+                <td>Windows only</td>
+                <td>Closed binary</td>
+                <td>Multiple apps</td>
+              </tr>
+              <tr>
+                <td><strong>HTTP/HTTPS + Native WebDAV Drive</strong></td>
+                <td><span class="pill pill-emerald">Full RFC 4918</span></td>
+                <td>No</td>
+                <td>No</td>
+                <td>Internal only</td>
+                <td>Requires plugins</td>
+              </tr>
+              <tr>
+                <td><strong>FTP (MLSD / PASV / REST Resume)</strong></td>
+                <td><span class="pill pill-emerald">Built-in</span></td>
+                <td>No</td>
+                <td>No</td>
+                <td>No</td>
+                <td>Separate daemon</td>
+              </tr>
+              <tr>
+                <td><strong>Windowed TFTP (RFC 7440)</strong></td>
+                <td><span class="pill pill-emerald">Up to 64x win</span></td>
+                <td>Basic</td>
+                <td>Basic</td>
+                <td>Basic</td>
+                <td>No</td>
+              </tr>
+              <tr>
+                <td><strong>Full DHCPv4 + Safe ProxyDHCP (4011)</strong></td>
+                <td><span class="pill pill-emerald">Zero-Alloc O(1)</span></td>
+                <td>Yes</td>
+                <td>DHCP only</td>
+                <td>Limited</td>
+                <td>No</td>
+              </tr>
+              <tr>
+                <td><strong>Windows 10/11 UDF ISO + wimboot Injection</strong></td>
+                <td><span class="pill pill-emerald">Pure Rust UDF</span></td>
+                <td>Manual scripts</td>
+                <td>Manual WDS</td>
+                <td>Proprietary</td>
+                <td>No</td>
+              </tr>
+              <tr>
+                <td><strong>Embedded 60 FPS NOC Web UI (10k+ clients)</strong></td>
+                <td><span class="pill pill-emerald">React + WS :6363</span></td>
+                <td>No</td>
+                <td>Win32 dialog</td>
+                <td>Basic Web UI</td>
+                <td>No</td>
+              </tr>
+              <tr>
+                <td><strong>100% Open Source (MIT)</strong></td>
+                <td><span class="pill pill-emerald">MIT</span></td>
+                <td>GPL</td>
+                <td>Freeware</td>
+                <td>Closed/Paid</td>
+                <td>Mixed</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- SYSTEM ARCHITECTURE -->
+      <section id="architecture">
+        <h2>System Architecture</h2>
+        <p class="lead">Every protocol engine runs concurrently on Tokio's multi-threaded async work-stealing runtime, managed by an independent <code>ServiceSupervisor</code> that supports hot-start, stop, and restart without dropping neighboring services.</p>
+
+        <div class="diagram-frame">
+          <img src="assets/architecture.svg" alt="NetBork Single-Binary System Architecture Diagram" />
+          <div class="diagram-caption">
+            <span>Figure 1 — Internal Tokio Runtime, Lock-Free AppState, 7 Protocol Engines &amp; Embedded SPA</span>
+            <span>Click diagram to zoom ⤢</span>
+          </div>
+        </div>
+
+        <h3>Default Port Allocation Map</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Service</th>
+                <th>Transport</th>
+                <th>Default Port</th>
+                <th>Standard LAN Port</th>
+                <th>Notes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Web Dashboard &amp; API</strong></td>
+                <td>TCP (HTTP + WS)</td>
+                <td><code>6363</code></td>
+                <td><code>6363</code></td>
+                <td>Auto-opens browser on startup (use <code>--no-browser</code> for headless)</td>
+              </tr>
+              <tr>
+                <td><strong>HTTP + WebDAV File Server</strong></td>
+                <td>TCP (HTTP/1.1 &amp; H2)</td>
+                <td><code>8000</code></td>
+                <td><code>80</code></td>
+                <td>Also serves <code>/netboot/boot.ipxe</code>, <code>/netboot/winpe/*</code>, <code>/bootloaders/*</code></td>
+              </tr>
+              <tr>
+                <td><strong>HTTPS + WebDAV (TLS)</strong></td>
+                <td>TCP (TLS 1.2/1.3)</td>
+                <td><code>8443</code></td>
+                <td><code>443</code></td>
+                <td>Auto-generates X.509 SAN cert via pure-Rust <code>rcgen</code> + <code>rustls</code></td>
+              </tr>
+              <tr>
+                <td><strong>FTP Server</strong></td>
+                <td>TCP + PASV Range</td>
+                <td><code>2121</code> (50000–50100)</td>
+                <td><code>21</code></td>
+                <td>Anonymous &amp; per-user accounts, <code>MLSD</code>, <code>REST</code> resume</td>
+              </tr>
+              <tr>
+                <td><strong>Windowed TFTP Server</strong></td>
+                <td>UDP</td>
+                <td><code>6969</code></td>
+                <td><code>69</code></td>
+                <td>PXE firmware requires UDP <code>69</code> (requires Admin / <code>CAP_NET_BIND_SERVICE</code>)</td>
+              </tr>
+              <tr>
+                <td><strong>DNS Server</strong></td>
+                <td>UDP + TCP</td>
+                <td><code>5353</code></td>
+                <td><code>53</code></td>
+                <td>Set to <code>53</code> for LAN clients; auto-resolves DHCP lease hostnames</td>
+              </tr>
+              <tr>
+                <td><strong>DHCPv4 &amp; ProxyDHCP</strong></td>
+                <td>UDP</td>
+                <td><code>67</code> (+ <code>4011</code> BINL)</td>
+                <td><code>67</code> / <code>4011</code></td>
+                <td>Mutually exclusive; ProxyDHCP coexists safely with an existing router</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- QUICK START & INSTALL -->
+      <section id="quickstart">
+        <h2>Quick Start &amp; Installation</h2>
+        <p class="lead">Download the single portable binary for your platform—no installers, no Node.js, no Python, no OpenSSL DLLs. Double-click or run from terminal and NetBork immediately launches its Web Dashboard at <code>http://127.0.0.1:6363</code>.</p>
+
+        <div class="tabs">
+          <div class="tab-bar">
+            <button class="tab-btn active" data-tab="qs-win">Windows (x86_64)</button>
+            <button class="tab-btn" data-tab="qs-linux">Linux (x86_64 / ARM64)</button>
+            <button class="tab-btn" data-tab="qs-mac">macOS (Apple Silicon / Intel)</button>
+            <button class="tab-btn" data-tab="qs-src">Build from Source</button>
+          </div>
+
+          <div class="tab-panel active" data-panel="qs-win">
+            <div class="code-block">
+              <div class="code-header"><span>PowerShell — Download &amp; Run Portable Exe</span><button class="copy-btn">Copy</button></div>
+              <pre><code># Download latest Windows portable executable from GitHub Releases
+Invoke-WebRequest -Uri "https://github.com/TinToSer/NeTBork/releases/latest/download/netbork-windows-x86_64.exe" -OutFile "netbork.exe"
+
+# Launch (automatically opens http://127.0.0.1:6363 in your browser!)
+.\netbork.exe
+
+# Optional: Run the built-in 10,000-client live UDP DHCP speed benchmark
+.\netbork.exe --bench-dhcp 10000</code></pre>
+            </div>
+            <div class="callout callout-info">
+              <strong>Real Hardware PXE / DHCP on Windows:</strong> Right-click PowerShell → <em>Run as Administrator</em> so NetBork can bind privileged UDP ports <code>67</code> (DHCP/ProxyDHCP), <code>69</code> (TFTP), and <code>53</code> (DNS).
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="qs-linux">
+            <div class="code-block">
+              <div class="code-header"><span>Bash — Linux Portable Binary + Non-Root Privileged Ports</span><button class="copy-btn">Copy</button></div>
+              <pre><code># Download for Linux x86_64 (or replace with netbork-linux-aarch64 for ARM64 / Raspberry Pi)
+curl -fSL https://github.com/TinToSer/NeTBork/releases/latest/download/netbork-linux-x86_64 -o netbork
+chmod +x netbork
+
+# Optional: Allow binding ports 53/67/69/80 WITHOUT running as root!
+sudo setcap 'cap_net_bind_service=+ep' ./netbork
+
+# Run interactively (or pass --no-browser on headless servers)
+./netbork --no-browser</code></pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="qs-mac">
+            <div class="code-block">
+              <div class="code-header"><span>Zsh — macOS Apple Silicon / Intel</span><button class="copy-btn">Copy</button></div>
+              <pre><code>curl -fSL https://github.com/TinToSer/NeTBork/releases/latest/download/netbork-macos-aarch64 -o netbork
+chmod +x netbork
+./netbork</code></pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="qs-src">
+            <div class="code-block">
+              <div class="code-header"><span>Build Single Portable Binary from Source (Rust + Node 22)</span><button class="copy-btn">Copy</button></div>
+              <pre><code>git clone https://github.com/TinToSer/NeTBork.git
+cd NeTBork
+
+# 1. Compile the embedded React/TypeScript frontend
+cd frontend &amp;&amp; npm ci &amp;&amp; npm run build &amp;&amp; cd ..
+
+# 2. Run all live multi-protocol integration tests
+cargo test -- --nocapture
+
+# 3. Compile optimized LTO single binary (embeds frontend/dist automatically)
+cargo build --release
+./target/release/netbork</code></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- FILE SERVERS -->
+      <section id="file-servers">
+        <h2>Multi-Protocol File Servers (HTTP/S, WebDAV, FTP, TFTP)</h2>
+        <p class="lead">Share the exact same directory simultaneously over HTTP/HTTPS, mountable WebDAV network drives, FTP, and high-speed windowed TFTP—all protected by canonical path-traversal jailing (<code>safe_join</code>).</p>
+
+        <div class="card-grid">
+          <div class="card">
+            <div class="card-title">HTTP/HTTPS + WebDAV <span class="pill pill-cyan">RFC 4918</span></div>
+            <p>Full HTTP/1.1 &amp; HTTP/2 streaming with <code>206 Partial Content</code> byte-range seeking, <code>ETag</code>, HTML directory listing, streaming <code>PUT</code> uploads, and full WebDAV (<code>PROPFIND</code>, <code>MKCOL</code>, <code>MOVE</code>, <code>COPY</code>, <code>LOCK</code>/<code>UNLOCK</code>).</p>
+          </div>
+          <div class="card">
+            <div class="card-title">Async FTP Server <span class="pill pill-emerald">RFC 959/3659</span></div>
+            <p>Supports <code>PASV</code> (with configurable port range &amp; advertise IP), <code>EPSV</code>, <code>PORT</code>, <code>MLSD</code>/<code>MLST</code>, <code>REST</code> byte-offset resume, <code>SIZE</code>, <code>MDTM</code>, anonymous access, and per-user chroot directories.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">Windowed TFTP <span class="pill pill-amber">RFC 7440</span></div>
+            <p>Negotiates <code>blksize</code> up to 65464, <code>tsize</code>, <code>timeout</code>, and <code>windowsize</code> up to 64 blocks per ACK. Automatic block wraparound (&gt;32 MB files) + virtual fallback to <code>bootloaders/</code> and shared files.</p>
+          </div>
+        </div>
+
+        <h3>Mount NetBork WebDAV as a Native OS Network Drive</h3>
+        <div class="tabs">
+          <div class="tab-bar">
+            <button class="tab-btn active" data-tab="dav-win">Windows Explorer</button>
+            <button class="tab-btn" data-tab="dav-mac">macOS Finder</button>
+            <button class="tab-btn" data-tab="dav-lin">Linux (davfs2 / gio)</button>
+            <button class="tab-btn" data-tab="dav-curl">cURL / CLI</button>
+          </div>
+          <div class="tab-panel active" data-panel="dav-win">
+            <div class="code-block">
+              <div class="code-header"><span>Windows CMD / PowerShell</span><button class="copy-btn">Copy</button></div>
+              <pre><code># Mount NetBork as drive Z: in Windows Explorer
+net use Z: http://&lt;NETBORK-IP&gt;:8000 /persistent:no
+
+# Unmount when finished
+net use Z: /delete</code></pre>
+            </div>
+          </div>
+          <div class="tab-panel" data-panel="dav-mac">
+            <div class="code-block">
+              <div class="code-header"><span>macOS Finder (Cmd + K) or Terminal</span><button class="copy-btn">Copy</button></div>
+              <pre><code># Press Cmd + K in Finder and enter:
+http://&lt;NETBORK-IP&gt;:8000
+
+# Or mount directly from Terminal:
+mkdir -p ~/netbork &amp;&amp; mount_webdav http://&lt;NETBORK-IP&gt;:8000 ~/netbork</code></pre>
+            </div>
+          </div>
+          <div class="tab-panel" data-panel="dav-lin">
+            <div class="code-block">
+              <div class="code-header"><span>Linux Desktop (gio) or Headless (davfs2)</span><button class="copy-btn">Copy</button></div>
+              <pre><code># GNOME / Desktop file manager mount:
+gio mount dav://&lt;NETBORK-IP&gt;:8000/
+
+# Headless mount via davfs2:
+sudo mount -t davfs http://&lt;NETBORK-IP&gt;:8000 /mnt/netbork</code></pre>
+            </div>
+          </div>
+          <div class="tab-panel" data-panel="dav-curl">
+            <div class="code-block">
+              <div class="code-header"><span>cURL Streaming Upload, Range Download &amp; PROPFIND</span><button class="copy-btn">Copy</button></div>
+              <pre><code># Upload a large file via HTTP PUT
+curl -T ubuntu-24.04.iso http://&lt;NETBORK-IP&gt;:8000/isos/ubuntu-24.04.iso
+
+# Resumable byte-range download
+curl -C - -O http://&lt;NETBORK-IP&gt;:8000/isos/ubuntu-24.04.iso
+
+# WebDAV XML directory discovery
+curl -X PROPFIND -H "Depth: 1" http://&lt;NETBORK-IP&gt;:8000/</code></pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="diagram-frame">
+          <img src="assets/dns-tftp-diagrams.svg" alt="DNS Resolution Waterfall and Windowed TFTP RFC 7440 Diagram" />
+          <div class="diagram-caption">
+            <span>Figure 2 — DNS 5-Stage Resolution Waterfall (left) &amp; Windowed RFC 7440 TFTP Pipelining Speedup (right)</span>
+            <span>Click diagram to zoom ⤢</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- ULTRAFAST DHCP & PROXYDHCP -->
+      <section id="dhcp">
+        <h2>Ultrafast DHCPv4 &amp; ProxyDHCP Engine</h2>
+        <p class="lead">Built from the ground up in zero-allocation Rust to handle boot storms of 10,000+ simultaneous machines with sub-100 microsecond live UDP OFFER latency and zero blocking disk I/O.</p>
+
+        <div class="diagram-frame">
+          <img src="assets/dhcp-internals.svg" alt="NetBork Zero-Alloc DHCPv4 Engine Pipeline and 10k Benchmark" />
+          <div class="diagram-caption">
+            <span>Figure 3 — Zero-Alloc DHCP Hot Path &amp; Real 10,000-Client Release Benchmark (5.23M offers/s core · 78.9 µs UDP p50)</span>
+            <span>Click diagram to zoom ⤢</span>
+          </div>
+        </div>
+
+        <h3>ProxyDHCP vs. Full DHCPv4 Mode</h3>
+        <div class="card-grid">
+          <div class="card">
+            <div class="card-title">ProxyDHCP Mode <span class="pill pill-emerald">Safe on Existing LANs</span></div>
+            <p>Listens on UDP <code>67</code> and BINL UDP <code>4011</code>. Never assigns IP addresses (<code>yiaddr = 0.0.0.0</code>). Your corporate or home router keeps handing out IPs while NetBork exclusively responds to <code>PXEClient</code>/<code>HTTPClient</code>/<code>iPXE</code> frames with bootfile &amp; TFTP/HTTP URLs.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">Full DHCPv4 Mode <span class="pill pill-amber">Isolated Lab / Bench</span></div>
+            <p>Authoritative RFC 2131 server handling <code>DISCOVER</code>, <code>OFFER</code>, <code>REQUEST</code>, <code>ACK</code>, <code>NAK</code>, <code>RELEASE</code>, <code>DECLINE</code>, and <code>INFORM</code>. Features an amortized <code>O(1)</code> pool cursor, static MAC reservations, automatic DNS registration, and debounced JSON persistence.</p>
+          </div>
+        </div>
+
+        <h3>PXE / iPXE / UEFI HTTP Boot Architecture Routing Matrix</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Client Signal</th>
+                <th>Option 93 / 60 / 77</th>
+                <th>Bootfile / URL Delivered by NetBork</th>
+                <th>Transport</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Legacy BIOS PXE</strong></td>
+                <td>Opt 93 = <code>0x0000</code></td>
+                <td><code>undionly.kpxe</code></td>
+                <td>Windowed TFTP</td>
+              </tr>
+              <tr>
+                <td><strong>UEFI IA32 (32-bit)</strong></td>
+                <td>Opt 93 = <code>0x0006</code></td>
+                <td><code>ipxe-ia32.efi</code></td>
+                <td>Windowed TFTP</td>
+              </tr>
+              <tr>
+                <td><strong>UEFI x86_64 (64-bit)</strong></td>
+                <td>Opt 93 = <code>0x0007</code> / <code>0x0009</code></td>
+                <td><code>ipxe.efi</code> (or <code>snponly.efi</code>)</td>
+                <td>Windowed TFTP</td>
+              </tr>
+              <tr>
+                <td><strong>UEFI ARM64</strong></td>
+                <td>Opt 93 = <code>0x000B</code></td>
+                <td><code>ipxe-arm64.efi</code></td>
+                <td>Windowed TFTP</td>
+              </tr>
+              <tr>
+                <td><strong>Native UEFI HTTP Boot</strong></td>
+                <td>Opt 60 = <code>HTTPClient...</code> (<code>0x0010</code>/<code>0x0013</code>)</td>
+                <td><code>http://&lt;ip&gt;:8000/bootloaders/ipxe.efi</code></td>
+                <td><span class="pill pill-emerald">Direct HTTP (No TFTP!)</span></td>
+              </tr>
+              <tr>
+                <td><strong>iPXE Chainloaded (Loop Breaker)</strong></td>
+                <td>Opt 77 contains <code>iPXE</code> or Opt 175</td>
+                <td><code>http://&lt;ip&gt;:8000/netboot/boot.ipxe?mac=&lt;mac&gt;&amp;arch=&lt;a&gt;</code></td>
+                <td><span class="pill pill-cyan">Multi-Gigabit HTTP</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Reproduce the Benchmark Yourself</h3>
+        <div class="code-block">
+          <div class="code-header"><span>Run NetBork's Built-In Live UDP DHCP Stress Benchmark</span><button class="copy-btn">Copy</button></div>
+          <pre><code># Tests both pure zero-alloc core throughput AND live loopback UDP DISCOVER→OFFER→REQUEST→ACK
+./netbork --bench-dhcp 10000</code></pre>
+        </div>
+      </section>
+
+      <!-- UNIVERSAL LINUX & WINDOWS NETBOOT -->
+      <section id="netboot">
+        <h2>Universal Linux &amp; Windows NetBoot Studio</h2>
+        <p class="lead">Network-boot modern Linux distributions and full Windows 10/11/Server installers across Legacy BIOS, UEFI x64, and UEFI ARM64 hardware at full line speed over HTTP.</p>
+
+        <div class="diagram-frame">
+          <img src="assets/netboot-flow.svg" alt="Universal Linux and Windows NetBoot Sequence Diagram" />
+          <div class="diagram-caption">
+            <span>Figure 4 — End-to-End PXE/iPXE/UEFI HTTP Boot Flow for Linux Live/Installer ISOs &amp; Windows wimboot + WinPE Injection</span>
+            <span>Click diagram to zoom ⤢</span>
+          </div>
+        </div>
+
+        <h3>4-Step Zero-Friction NetBoot Setup</h3>
+        <div class="card-grid">
+          <div class="card">
+            <div class="card-title">1. Fetch Bootloaders <span class="pill pill-cyan">1 Click</span></div>
+            <p>Open <strong>NetBoot Studio</strong> in the Web UI and click <em>Fetch Official</em> on <code>undionly.kpxe</code>, <code>ipxe.efi</code>, and <code>wimboot</code> (or drag-and-drop custom binaries for air-gapped networks).</p>
+          </div>
+          <div class="card">
+            <div class="card-title">2. Drop Your ISOs <span class="pill pill-amber">UDF &amp; ISO9660</span></div>
+            <p>Drag any Windows 10/11/Server ISO (ECMA-167 UDF) or Linux ISO (Ubuntu, Debian, Fedora, Arch, Alpine) into the <strong>File Servers</strong> tab.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">3. Auto-Inspect &amp; Import <span class="pill pill-emerald">Pure Rust</span></div>
+            <p>Click <em>Inspect → Import to NetBoot Menu</em>. NetBork extracts <code>vmlinuz</code>/<code>initrd</code> or <code>BCD</code>/<code>boot.sdi</code>/<code>boot.wim</code> + install sources natively in Rust with zero external tools.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">4. Start ProxyDHCP + TFTP <span class="pill pill-violet">PXE Ready</span></div>
+            <p>Set TFTP to port <code>69</code>, start <strong>ProxyDHCP</strong> (or Full DHCPv4), and PXE-boot any bare-metal PC or VM on your LAN!</p>
+          </div>
+        </div>
+
+        <h3>Windows 10 / 11 / Server In-Memory WinPE Injection (Zero WIM Editing)</h3>
+        <p style="color:var(--muted);font-size:0.9rem;">
+          Unlike legacy WDS that crawls over TFTP and forces offline DISM edits of <code>boot.wim</code>, NetBork boots Windows via iPXE <code>wimboot</code> over HTTP and dynamically injects three virtual files straight into <code>X:\Windows\System32\</code> in RAM:
+        </p>
+        <div class="code-block">
+          <div class="code-header"><span>Generated iPXE Script for Windows 11 Setup (/netboot/entry/win11.ipxe)</span><button class="copy-btn">Copy</button></div>
+          <pre><code>#!ipxe
+set base http://192.168.1.10:8000
+kernel ${base}/bootloaders/wimboot
+initrd ${base}/netboot/winpe/win11/winpeshl.ini     winpeshl.ini
+initrd ${base}/netboot/winpe/win11/startnet.cmd     startnet.cmd
+initrd ${base}/netboot/winpe/win11/autounattend.xml autounattend.xml
+initrd ${base}/netboot/images/win11/boot/bcd        BCD
+initrd ${base}/netboot/images/win11/boot/boot.sdi   boot.sdi
+initrd ${base}/netboot/images/win11/sources/boot.wim boot.wim
+boot</code></pre>
+        </div>
+
+        <h3>Linux NetBoot Recipes (Auto-Generated by ISO Importer)</h3>
+        <div class="tabs">
+          <div class="tab-bar">
+            <button class="tab-btn active" data-tab="nb-ubu">Ubuntu 24.04 Live</button>
+            <button class="tab-btn" data-tab="nb-deb">Debian / Proxmox</button>
+            <button class="tab-btn" data-tab="nb-fed">Fedora / Rocky / RHEL</button>
+            <button class="tab-btn" data-tab="nb-alp">Alpine Linux</button>
+          </div>
+          <div class="tab-panel active" data-panel="nb-ubu">
+            <div class="code-block">
+              <div class="code-header"><span>Ubuntu Casper HTTP ISO Boot</span><button class="copy-btn">Copy</button></div>
+              <pre><code>#!ipxe
+set base http://192.168.1.10:8000
+kernel ${base}/netboot/images/ubuntu/casper/vmlinuz initrd=initrd ip=dhcp boot=casper cloud-config-url=/dev/null url=${base}/isos/ubuntu-24.04-live-server-amd64.iso ---
+initrd ${base}/netboot/images/ubuntu/casper/initrd
+boot</code></pre>
+            </div>
+          </div>
+          <div class="tab-panel" data-panel="nb-deb">
+            <div class="code-block">
+              <div class="code-header"><span>Debian Live HTTP Boot</span><button class="copy-btn">Copy</button></div>
+              <pre><code>#!ipxe
+set base http://192.168.1.10:8000
+kernel ${base}/netboot/images/debian/live/vmlinuz initrd=initrd.img ip=dhcp boot=live fetch=${base}/isos/debian-live.iso
+initrd ${base}/netboot/images/debian/live/initrd.img
+boot</code></pre>
+            </div>
+          </div>
+          <div class="tab-panel" data-panel="nb-fed">
+            <div class="code-block">
+              <div class="code-header"><span>Fedora / RHEL / Rocky HTTP Repo Boot</span><button class="copy-btn">Copy</button></div>
+              <pre><code>#!ipxe
+set base http://192.168.1.10:8000
+kernel ${base}/netboot/images/rocky/images/pxeboot/vmlinuz initrd=initrd.img ip=dhcp inst.repo=${base}/netboot/images/rocky
+initrd ${base}/netboot/images/rocky/images/pxeboot/initrd.img
+boot</code></pre>
+            </div>
+          </div>
+          <div class="tab-panel" data-panel="nb-alp">
+            <div class="code-block">
+              <div class="code-header"><span>Alpine Linux Ultra-Fast RAM Boot</span><button class="copy-btn">Copy</button></div>
+              <pre><code>#!ipxe
+set base http://192.168.1.10:8000
+kernel ${base}/netboot/images/alpine/vmlinuz-lts initrd=initramfs-lts modules=loop,squashfs,sd-mod,usb-storage ip=dhcp quiet
+initrd ${base}/netboot/images/alpine/initramfs-lts
+boot</code></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- DNS SERVER -->
+      <section id="dns">
+        <h2>DNS Server &amp; Automatic DHCP DNS</h2>
+        <p class="lead">RFC 1035 authoritative and forwarding DNS engine listening on both UDP and TCP with lock-free <code>DashMap</code> TTL caching, wildcard zones, ad/tracker sinkhole blocklisting, and zero-config DHCP lease resolution.</p>
+
+        <div class="card-grid">
+          <div class="card">
+            <div class="card-title">Supported Record Types <span class="pill pill-violet">RFC 1035</span></div>
+            <p><code>A</code>, <code>AAAA</code>, <code>CNAME</code> (with automatic local target chaining), <code>MX</code> (with priority), <code>TXT</code>, <code>PTR</code>, <code>NS</code>, <code>SRV</code>, and wildcard domains such as <code>*.lab.lan</code>.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">Dynamic DHCP Auto-DNS <span class="pill pill-emerald">A + PTR</span></div>
+            <p>Every machine leased by NetBork's DHCPv4 server is immediately resolvable via <code>&lt;hostname&gt;.&lt;local_domain&gt;</code> and reverse <code>in-addr.arpa</code> PTR queries in <code>O(1)</code> time.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">Blocklist &amp; Live Tester <span class="pill pill-rose">Sinkhole</span></div>
+            <p>Sinkhole unwanted domains and all subdomains to <code>0.0.0.0</code> / <code>::</code>. Test any query straight from the Web UI with microsecond latency readouts and real-time WebSocket query logs.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- EMBEDDED WEB DASHBOARD -->
+      <section id="webui">
+        <h2>Embedded 60 FPS NOC Web Dashboard</h2>
+        <p class="lead">Compiled directly into the Rust binary via <code>rust-embed</code> and served on <code>http://127.0.0.1:6363</code>. Automatically opens in your default browser on launch.</p>
+
+        <div class="card-grid">
+          <div class="card">
+            <div class="card-title">Live 1Hz WebSocket Telemetry</div>
+            <p>Streams real-time TX/RX bandwidth SVG sparklines, protocol counters, active file transfers, DNS queries, and filterable service events with automatic reconnection.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">Virtualized 10,000+ Row Tables</div>
+            <p>Custom DOM-virtualized <code>VirtualTable</code> with sticky headers, clearly visible scrollbars, and instant search keeps DHCP client lists, DNS records, and large directories locked at 60 FPS.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">Drag-and-Drop Explorer &amp; NetBoot Studio</div>
+            <p>Upload multi-GB ISOs right in your browser, inspect ISO9660/UDF contents live, edit Windows <code>autounattend.xml</code>, pin MAC auto-boot profiles, and preview generated iPXE scripts.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- CLI FLAGS & CONFIG -->
+      <section id="cli-config">
+        <h2>CLI Flags &amp; <code>netbork.toml</code> Reference</h2>
+
+        <h3>Command-Line Flags</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Flag</th><th>Default</th><th>Description</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>-c, --config &lt;PATH&gt;</code></td><td><code>netbork.toml</code></td><td>Path to TOML configuration file (auto-created on first launch)</td></tr>
+              <tr><td><code>--ui-port &lt;PORT&gt;</code></td><td><code>6363</code></td><td>Override embedded Web Dashboard listening port</td></tr>
+              <tr><td><code>--http-port &lt;PORT&gt;</code></td><td><code>8000</code></td><td>Override HTTP/WebDAV file server port</td></tr>
+              <tr><td><code>-r, --root &lt;DIR&gt;</code></td><td><code>netbork-data/files</code></td><td>Override shared file storage root directory (HTTP + WebDAV + FTP)</td></tr>
+              <tr><td><code>--ip &lt;IPV4&gt;</code></td><td>Auto-detected LAN IP</td><td>Override advertised LAN IP for DHCP, FTP PASV, and iPXE URLs</td></tr>
+              <tr><td><code>--bench-dhcp [N]</code></td><td><code>5000</code></td><td>Run built-in live UDP DHCP OFFER/ACK benchmark with <em>N</em> unique MACs and exit</td></tr>
+              <tr><td><code>--no-browser</code></td><td><code>false</code></td><td>Suppress automatic browser launch (ideal for headless Linux / services)</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Complete <code>netbork.toml</code> Example</h3>
+        <div class="code-block">
+          <div class="code-header"><span>netbork.toml</span><button class="copy-btn">Copy</button></div>
+          <pre><code>[general]
+server_name = "NetBork"
+bind_ip = "0.0.0.0"
+advertise_ip = "192.168.1.10"
+data_dir = "netbork-data"
+root_dir = "netbork-data/files"
+
+[web_ui]
+bind_ip = "0.0.0.0"
+port = 6363
+tls_enabled = false
+
+[http_files]
+enabled = true
+bind_ip = "0.0.0.0"
+port = 8000
+tls_enabled = false
+tls_port = 8443
+root_dir = "netbork-data/files"
+read_only = false
+enable_webdav = true
+enable_directory_listing = true
+max_upload_mb = 16384
+
+[ftp]
+enabled = true
+bind_ip = "0.0.0.0"
+port = 2121
+root_dir = "netbork-data/files"
+read_only = false
+allow_anonymous = true
+pasv_port_start = 50000
+pasv_port_end = 50100
+pasv_advertise_ip = "192.168.1.10"
+
+[tftp]
+enabled = true
+bind_ip = "0.0.0.0"
+port = 6969           # Change to 69 for bare-metal PXE firmware
+root_dir = "netbork-data/tftp"
+allow_write = false
+max_blksize = 1468
+max_windowsize = 16
+timeout_secs = 3
+max_retries = 5
+
+[dns]
+enabled = false
+bind_ip = "0.0.0.0"
+port = 5353           # Change to 53 for LAN DNS clients
+enable_tcp = true
+local_domain = "lan"
+register_dhcp_leases = true
+upstreams = ["1.1.1.1:53", "8.8.8.8:53"]
+cache_enabled = true
+cache_max_entries = 10000
+
+[dhcp]
+enabled = false
+mode = "proxy_only"   # "proxy_only" (safe with router) or "full"
+bind_ip = "0.0.0.0"
+server_ip = "192.168.1.10"
+subnet_mask = "255.255.255.0"
+pool_start = "192.168.1.100"
+pool_end = "192.168.1.200"
+router = "192.168.1.1"
+dns_servers = ["192.168.1.10", "1.1.1.1"]
+domain_name = "lan"
+lease_time_secs = 86400
+pxe_enabled = true
+proxy_port = 4011</code></pre>
+        </div>
+      </section>
+
+      <!-- REST API & WEBSOCKET REFERENCE -->
+      <section id="api-reference">
+        <h2>REST API &amp; WebSocket Telemetry Reference</h2>
+        <p class="lead">Automate NetBork from Terraform, Ansible, CI pipelines, or custom scripts via its JSON REST API and live WebSocket stream on port <code>6363</code>.</p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Method &amp; Endpoint</th><th>Purpose</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>GET /api/overview</code></td><td>Full system snapshot: metrics, all 7 service statuses, interfaces, active transfers, recent events</td></tr>
+              <tr><td><code>POST /api/services/{name}/{action}</code></td><td>Control <code>http_files</code>, <code>https_files</code>, <code>ftp</code>, <code>tftp</code>, <code>dns</code>, <code>dhcp</code>, <code>proxy_dhcp</code> with <code>start</code> | <code>stop</code> | <code>restart</code></td></tr>
+              <tr><td><code>GET / PUT /api/config</code></td><td>Read or atomically update &amp; persist full <code>AppConfig</code> (refreshes zero-alloc DHCP snapshot)</td></tr>
+              <tr><td><code>GET / DELETE /api/files?scope=files&amp;path=</code></td><td>Browse or delete files across <code>files</code>, <code>tftp</code>, or <code>bootloaders</code> scopes</td></tr>
+              <tr><td><code>POST /api/files/upload</code></td><td>Streaming multipart upload (supports multi-GB Windows/Linux ISOs)</td></tr>
+              <tr><td><code>GET /api/dns</code> · <code>POST /api/dns/lookup</code></td><td>Inspect DNS state/logs, manage local records, flush cache, or run live resolver tests</td></tr>
+              <tr><td><code>GET /api/dhcp</code> · <code>GET /api/dhcp/leases?q=&amp;offset=&amp;limit=</code></td><td>Fetch DHCP config + fast server-side searchable/paginated leases for 10,000+ clients</td></tr>
+              <tr><td><code>POST / DELETE /api/dhcp/reservations</code></td><td>Pin or remove static MAC-to-IP reservations</td></tr>
+              <tr><td><code>GET /api/netboot</code> · <code>POST /api/netboot/iso/inspect</code></td><td>List bootloaders/profiles/ISOs, download official iPXE/wimboot, or inspect/import UDF &amp; ISO9660 images</td></tr>
+              <tr><td><code>POST /api/tls/regenerate</code></td><td>Regenerate self-signed X.509 SAN TLS certificate covering current LAN IPs</td></tr>
+              <tr><td><code>WS /api/ws</code></td><td>Real-time JSON stream: <code>metrics</code> (1Hz), <code>event</code>, <code>dns_query</code>, <code>service_status_changed</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- FIREWALL & TROUBLESHOOTING -->
+      <section id="firewall">
+        <h2>Firewall Rules &amp; Troubleshooting</h2>
+        <div class="tabs">
+          <div class="tab-bar">
+            <button class="tab-btn active" data-tab="fw-win">Windows Firewall (PowerShell)</button>
+            <button class="tab-btn" data-tab="fw-ufw">Linux UFW (Ubuntu/Debian)</button>
+            <button class="tab-btn" data-tab="fw-fed">Linux firewalld (Fedora/RHEL)</button>
+          </div>
+          <div class="tab-panel active" data-panel="fw-win">
+            <div class="code-block">
+              <div class="code-header"><span>Run in Elevated PowerShell to Allow NetBork LAN Traffic</span><button class="copy-btn">Copy</button></div>
+              <pre><code>New-NetFirewallRule -DisplayName "NetBork TCP (UI/HTTP/HTTPS/FTP/DNS)" -Direction Inbound -Protocol TCP -LocalPort 6363,8000,8443,2121,50000-50100,53 -Action Allow
+New-NetFirewallRule -DisplayName "NetBork UDP (TFTP/DHCP/ProxyDHCP/DNS)" -Direction Inbound -Protocol UDP -LocalPort 69,6969,67,4011,53,5353 -Action Allow</code></pre>
+            </div>
+          </div>
+          <div class="tab-panel" data-panel="fw-ufw">
+            <div class="code-block">
+              <div class="code-header"><span>Ubuntu / Debian UFW</span><button class="copy-btn">Copy</button></div>
+              <pre><code>sudo ufw allow 6363/tcp   # Web UI
+sudo ufw allow 8000/tcp   # HTTP + WebDAV
+sudo ufw allow 2121/tcp   # FTP
+sudo ufw allow 50000:50100/tcp # FTP PASV
+sudo ufw allow 69/udp     # TFTP (PXE)
+sudo ufw allow 67/udp     # DHCP / ProxyDHCP
+sudo ufw allow 4011/udp   # ProxyDHCP BINL
+sudo ufw allow 53         # DNS (UDP+TCP)</code></pre>
+            </div>
+          </div>
+          <div class="tab-panel" data-panel="fw-fed">
+            <div class="code-block">
+              <div class="code-header"><span>Fedora / Rocky / RHEL firewalld</span><button class="copy-btn">Copy</button></div>
+              <pre><code>sudo firewall-cmd --permanent --add-port={6363/tcp,8000/tcp,8443/tcp,2121/tcp,50000-50100/tcp,69/udp,67/udp,4011/udp,53/udp,53/tcp}
+sudo firewall-cmd --reload</code></pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout callout-warn">
+          <strong>Common PXE Checklist:</strong> (1) Verify TFTP is set to UDP port <code>69</code> and Running. (2) Ensure <code>undionly.kpxe</code> (BIOS) or <code>ipxe.efi</code> (UEFI x64) shows <em>Ready</em> in NetBoot Studio. (3) Confirm Secure Boot is disabled on target machines unless using a signed shim/bootloader. (4) Select your active LAN adapter IP under <strong>Settings → Detected IPv4 Network Interfaces</strong>.
+        </div>
+      </section>
+
+      <footer>
+        <div>⚡ <strong>NetBork</strong> — Open-Source Portable Networking Suite (MIT License)</div>
+        <div style="display:flex;gap:1.2rem;">
+          <a href="https://github.com/TinToSer/NeTBork" target="_blank" rel="noreferrer">GitHub Repository</a>
+          <a href="https://github.com/TinToSer/NeTBork/releases" target="_blank" rel="noreferrer">Download Releases</a>
+          <a href="https://github.com/TinToSer/NeTBork/issues" target="_blank" rel="noreferrer">Report an Issue</a>
+        </div>
+      </footer>
+    </main>
+  </div>
+
+  <!-- Zoomable Diagram Lightbox -->
+  <div id="lightbox" class="lightbox" role="dialog" aria-label="Zoomed Architecture Diagram">
+    <img id="lightbox-img" src="" alt="" />
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

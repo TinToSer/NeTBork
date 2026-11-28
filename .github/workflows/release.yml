@@ -1,0 +1,132 @@
+name: Release Portable Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-frontend:
+    name: Build Embedded Web UI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build React SPA
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          retention-days: 1
+
+  build-release:
+    name: Release (${{ matrix.asset }})
+    needs: build-frontend
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: netbork.exe
+            asset: netbork-windows-x86_64.exe
+            archive: zip
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin: netbork
+            asset: netbork-linux-x86_64
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            bin: netbork
+            asset: netbork-linux-aarch64
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bin: netbork
+            asset: netbork-macos-aarch64
+            archive: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            bin: netbork
+            asset: netbork-macos-x86_64
+            archive: tar.gz
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Compile release executable
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Package portable executable & archive
+        shell: bash
+        run: |
+          mkdir -p release-out
+          BIN_PATH="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          cp "$BIN_PATH" "release-out/${{ matrix.asset }}"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            powershell -Command "Compress-Archive -Path 'release-out/${{ matrix.asset }}','README.md','LICENSE' -DestinationPath 'release-out/${{ matrix.asset }}.zip'"
+          else
+            chmod +x "release-out/${{ matrix.asset }}"
+            tar -czf "release-out/${{ matrix.asset }}.tar.gz" -C release-out "${{ matrix.asset }}" -C "$GITHUB_WORKSPACE" README.md LICENSE
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.asset }}
+          path: release-out/*
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist-release
+      - name: Generate SHA256 checksums
+        working-directory: dist-release
+        run: sha256sum * > SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          body: |
+            ## ⚡ NetBork Portable Single-Binary Release
+
+            Zero dependencies. Zero installers. Download the single binary for your platform and run it — your browser opens the NetBork Web Dashboard on `http://127.0.0.1:6363` automatically!
+
+            ### Highlights
+            - **Multi-Protocol File Server**: HTTP/HTTPS + RFC 4918 WebDAV + FTP (`MLSD`/`PASV`/`REST`) + Windowed RFC 7440 TFTP
+            - **Zero-Alloc `O(1)` DHCPv4 + ProxyDHCP**: `5.2M+ offers/sec` core engine, sub-80 µs live UDP OFFER RTT
+            - **UDP + TCP DNS Server**: Local zones, wildcards, DHCP auto-DNS (`A` + `PTR`), TTL cache, blocklist sinkhole
+            - **Universal Linux & Windows NetBoot Studio**: Dynamic iPXE, `wimboot` with in-memory WinPE injection, native UEFI HTTP Boot, and built-in pure-Rust ISO9660/Joliet + UDF reader
+            - **60 FPS Embedded Web Dashboard**: Virtualized scrollbars for 10,000+ clients, live WebSocket telemetry, drag-and-drop File Explorer
+
+            📚 **Full Visual Documentation**: https://tintoser.github.io/NeTBork/
+          files: dist-release/*

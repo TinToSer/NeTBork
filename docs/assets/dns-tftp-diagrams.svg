@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 430" width="1120" height="430" role="img" aria-label="DNS Resolution Waterfall and Windowed TFTP Comparison">
+  <defs>
+    <marker id="arw" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+  </defs>
+
+  <rect width="1120" height="430" rx="18" fill="#070c18" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- LEFT PANEL: DNS WATERFALL -->
+  <rect x="28" y="28" width="522" height="374" rx="14" fill="#0b1324" stroke="#a855f7" stroke-opacity="0.5"/>
+  <text x="48" y="58" font-family="system-ui, sans-serif" font-size="16" font-weight="800" fill="#d8b4fe">DNS Resolution Waterfall (UDP &amp; TCP)</text>
+  <text x="48" y="78" font-family="ui-monospace, monospace" font-size="11" fill="#64748b">Sub-millisecond local &amp; cached lookups with DHCP auto-registration</text>
+
+  <g font-family="ui-monospace, monospace" font-size="11.5">
+    <rect x="48" y="96" width="482" height="44" rx="9" fill="#1b1024" stroke="#f43f5e" stroke-opacity="0.6"/>
+    <text x="64" y="122" fill="#fda4af" font-weight="700">1. Blocklist Sinkhole</text>
+    <text x="514" y="122" fill="#94a3b8" text-anchor="end">Match → 0.0.0.0 / ::</text>
+
+    <line x1="289" y1="140" x2="289" y2="154" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arw)"/>
+
+    <rect x="48" y="156" width="482" height="44" rx="9" fill="#0f1c30" stroke="#22d3ee" stroke-opacity="0.6"/>
+    <text x="64" y="182" fill="#67e8f9" font-weight="700">2. Authoritative Zones</text>
+    <text x="514" y="182" fill="#94a3b8" text-anchor="end">Exact · *.wild · CNAME chain</text>
+
+    <line x1="289" y1="200" x2="289" y2="214" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arw)"/>
+
+    <rect x="48" y="216" width="482" height="44" rx="9" fill="#0c1f24" stroke="#34d399" stroke-opacity="0.6"/>
+    <text x="64" y="242" fill="#6ee7b7" font-weight="700">3. Live DHCP Auto-DNS</text>
+    <text x="514" y="242" fill="#94a3b8" text-anchor="end">host.lan (A) + in-addr.arpa (PTR)</text>
+
+    <line x1="289" y1="260" x2="289" y2="274" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arw)"/>
+
+    <rect x="48" y="276" width="482" height="44" rx="9" fill="#111b33" stroke="#3b82f6" stroke-opacity="0.6"/>
+    <text x="64" y="302" fill="#93c5fd" font-weight="700">4. Lock-Free DashMap Cache</text>
+    <text x="514" y="302" fill="#94a3b8" text-anchor="end">In-place TXID patch (0 parse)</text>
+
+    <line x1="289" y1="320" x2="289" y2="334" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arw)"/>
+
+    <rect x="48" y="336" width="482" height="44" rx="9" fill="#171722" stroke="#f59e0b" stroke-opacity="0.6"/>
+    <text x="64" y="362" fill="#fcd34d" font-weight="700">5. Upstream Forwarders</text>
+    <text x="514" y="362" fill="#94a3b8" text-anchor="end">1.1.1.1 / 8.8.8.8 → cache TTL</text>
+  </g>
+
+  <!-- RIGHT PANEL: TFTP WINDOWED VS LEGACY -->
+  <rect x="570" y="28" width="522" height="374" rx="14" fill="#0b1324" stroke="#f59e0b" stroke-opacity="0.5"/>
+  <text x="590" y="58" font-family="system-ui, sans-serif" font-size="16" font-weight="800" fill="#fcd34d">TFTP RFC 7440 Windowed Pipelining</text>
+  <text x="590" y="78" font-family="ui-monospace, monospace" font-size="11" fill="#64748b">Why NetBork chainloads iPXE &amp; PXE images 10x–40x faster than legacy TFTP</text>
+
+  <!-- Legacy TFTP -->
+  <rect x="590" y="100" width="482" height="118" rx="10" fill="#070c18" stroke="#334155"/>
+  <text x="606" y="122" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#94a3b8">Legacy RFC 1350 (512B block, window = 1)</text>
+  <g font-family="ui-monospace, monospace" font-size="10">
+    <rect x="606" y="136" width="58" height="22" rx="4" fill="#475569"/>
+    <text x="635" y="151" fill="#e2e8f0" text-anchor="middle">DATA 1</text>
+    <rect x="674" y="136" width="48" height="22" rx="4" fill="#334155"/>
+    <text x="698" y="151" fill="#94a3b8" text-anchor="middle">ACK 1</text>
+    <rect x="732" y="136" width="58" height="22" rx="4" fill="#475569"/>
+    <text x="761" y="151" fill="#e2e8f0" text-anchor="middle">DATA 2</text>
+    <rect x="800" y="136" width="48" height="22" rx="4" fill="#334155"/>
+    <text x="824" y="151" fill="#94a3b8" text-anchor="middle">ACK 2</text>
+    <rect x="858" y="136" width="58" height="22" rx="4" fill="#475569"/>
+    <text x="887" y="151" fill="#e2e8f0" text-anchor="middle">DATA 3</text>
+    <rect x="926" y="136" width="48" height="22" rx="4" fill="#334155"/>
+    <text x="950" y="151" fill="#94a3b8" text-anchor="middle">ACK 3</text>
+    <text x="990" y="151" fill="#64748b">... 2000 RTTs</text>
+  </g>
+  <text x="606" y="198" font-family="ui-monospace, monospace" font-size="11" fill="#fb7185">1 MB file = 2,048 lock-step round-trips (stalled by latency)</text>
+
+  <!-- NetBork Windowed TFTP -->
+  <rect x="590" y="234" width="482" height="146" rx="10" fill="#070c18" stroke="#34d399" stroke-opacity="0.6"/>
+  <text x="606" y="258" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#6ee7b7">NetBork RFC 2348 + 7440 (blksize=1468, window=16)</text>
+  <g font-family="ui-monospace, monospace" font-size="10">
+    <rect x="606" y="274" width="42" height="24" rx="4" fill="#0891b2"/>
+    <text x="627" y="290" fill="#fff" text-anchor="middle">D1</text>
+    <rect x="652" y="274" width="42" height="24" rx="4" fill="#0891b2"/>
+    <text x="673" y="290" fill="#fff" text-anchor="middle">D2</text>
+    <rect x="698" y="274" width="42" height="24" rx="4" fill="#0891b2"/>
+    <text x="719" y="290" fill="#fff" text-anchor="middle">D3</text>
+    <rect x="744" y="274" width="42" height="24" rx="4" fill="#0891b2"/>
+    <text x="765" y="290" fill="#fff" text-anchor="middle">...</text>
+    <rect x="790" y="274" width="48" height="24" rx="4" fill="#0891b2"/>
+    <text x="814" y="290" fill="#fff" text-anchor="middle">D16</text>
+    <rect x="850" y="274" width="66" height="24" rx="4" fill="#059669"/>
+    <text x="883" y="290" fill="#fff" font-weight="700" text-anchor="middle">ACK 16</text>
+    <text x="930" y="290" fill="#34d399" font-weight="700">16x bursts!</text>
+  </g>
+  <text x="606" y="330" font-family="ui-monospace, monospace" font-size="11" fill="#34d399">1 MB file = only 44 round-trips (~46x fewer ACKs!)</text>
+  <text x="606" y="352" font-family="ui-monospace, monospace" font-size="10.5" fill="#94a3b8">Virtual path search: tftp/ → bootloaders/ → files/</text>
+  <text x="606" y="368" font-family="ui-monospace, monospace" font-size="10.5" fill="#94a3b8">Supports block rollover (&gt;32 MB files) + RFC 2349 tsize/timeout</text>
+</svg>

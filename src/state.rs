@@ -1,0 +1,272 @@
+use crate::config::AppConfig;
+use crate::protocols::dhcp::{DhcpLeaseStore, FastDhcpSnapshot};
+use crate::protocols::dns::DnsCache;
+use crate::supervisor::ServiceSupervisor;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock as StdRwLock};
+use tokio::sync::{broadcast, RwLock};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryEvent {
+    pub id: u64,
+    pub timestamp: DateTime<Utc>,
+    pub service: String,
+    pub level: String, // "info" | "warn" | "error" | "debug"
+    pub client: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DnsQueryLogEntry {
+    pub id: u64,
+    pub timestamp: DateTime<Utc>,
+    pub client_ip: String,
+    pub qname: String,
+    pub qtype: String,
+    pub status: String, // "local" | "dhcp" | "cache" | "upstream" | "blocked" | "nxdomain" | "error"
+    pub answer: String,
+    pub latency_us: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveTransfer {
+    pub id: String,
+    pub protocol: String,
+    pub client: String,
+    pub direction: String, // "download" | "upload"
+    pub filename: String,
+    pub bytes_transferred: u64,
+    pub total_bytes: Option<u64>,
+    pub started_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetricsSnapshot {
+    pub uptime_secs: u64,
+    pub http_requests: u64,
+    pub webdav_requests: u64,
+    pub ftp_commands: u64,
+    pub ftp_active_sessions: u64,
+    pub tftp_transfers: u64,
+    pub dns_queries: u64,
+    pub dns_cache_hits: u64,
+    pub dns_blocked: u64,
+    pub dhcp_packets: u64,
+    pub dhcp_active_leases: usize,
+    pub netboot_boots: u64,
+    pub bytes_tx: u64,
+    pub bytes_rx: u64,
+    pub tx_bps: u64,
+    pub rx_bps: u64,
+}
+
+#[derive(Default)]
+pub struct LiveCounters {
+    pub http_requests: AtomicU64,
+    pub webdav_requests: AtomicU64,
+    pub ftp_commands: AtomicU64,
+    pub ftp_active_sessions: AtomicU64,
+    pub tftp_transfers: AtomicU64,
+    pub dns_queries: AtomicU64,
+    pub dns_cache_hits: AtomicU64,
+    pub dns_blocked: AtomicU64,
+    pub dhcp_packets: AtomicU64,
+    pub netboot_boots: AtomicU64,
+    pub bytes_tx: AtomicU64,
+    pub bytes_rx: AtomicU64,
+    pub event_seq: AtomicU64,
+    pub dns_log_seq: AtomicU64,
+}
+
+pub struct AppState {
+    pub config_path: PathBuf,
+    pub config: RwLock<AppConfig>,
+    pub started_at: DateTime<Utc>,
+    pub counters: LiveCounters,
+    pub last_rates: RwLock<(u64, u64)>, // (tx_bps, rx_bps)
+    pub events: RwLock<VecDeque<TelemetryEvent>>,
+    pub dns_logs: RwLock<VecDeque<DnsQueryLogEntry>>,
+    pub transfers: RwLock<Vec<ActiveTransfer>>,
+    pub event_tx: broadcast::Sender<WsBroadcastMsg>,
+    pub leases: Arc<DhcpLeaseStore>,
+    pub dhcp_snapshot: StdRwLock<Arc<FastDhcpSnapshot>>,
+    pub dns_cache: Arc<DnsCache>,
+    pub supervisor: Arc<ServiceSupervisor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum WsBroadcastMsg {
+    Event(TelemetryEvent),
+    DnsQuery(DnsQueryLogEntry),
+    Metrics(MetricsSnapshot),
+    ServiceStatusChanged,
+}
+
+impl AppState {
+    pub fn new(config_path: PathBuf, config: AppConfig) -> Arc<Self> {
+        let lease_file = config.data_path().join("dhcp_leases.json");
+        let leases = Arc::new(DhcpLeaseStore::load_or_new(lease_file));
+        if tokio::runtime::Handle::try_current().is_ok() {
+            DhcpLeaseStore::spawn_background_persister(leases.clone());
+        }
+        let dhcp_snapshot = Arc::new(FastDhcpSnapshot::from_config(&config));
+        let dns_cache = Arc::new(DnsCache::new(config.dns.cache_max_entries));
+        let (event_tx, _) = broadcast::channel(512);
+
+        Arc::new(Self {
+            config_path,
+            config: RwLock::new(config),
+            started_at: Utc::now(),
+            counters: LiveCounters::default(),
+            last_rates: RwLock::new((0, 0)),
+            events: RwLock::new(VecDeque::with_capacity(500)),
+            dns_logs: RwLock::new(VecDeque::with_capacity(500)),
+            transfers: RwLock::new(Vec::new()),
+            event_tx,
+            leases,
+            dhcp_snapshot: StdRwLock::new(dhcp_snapshot),
+            dns_cache,
+            supervisor: Arc::new(ServiceSupervisor::new()),
+        })
+    }
+
+    #[inline(always)]
+    pub fn get_dhcp_snapshot(&self) -> Arc<FastDhcpSnapshot> {
+        self.dhcp_snapshot.read().unwrap().clone()
+    }
+
+    pub async fn refresh_dhcp_snapshot(&self) {
+        let cfg = self.config.read().await;
+        let snap = Arc::new(FastDhcpSnapshot::from_config(&cfg));
+        *self.dhcp_snapshot.write().unwrap() = snap;
+    }
+
+    pub async fn emit_event(
+        &self,
+        service: impl Into<String>,
+        level: impl Into<String>,
+        client: Option<String>,
+        message: impl Into<String>,
+    ) {
+        let ev = TelemetryEvent {
+            id: self.counters.event_seq.fetch_add(1, Ordering::Relaxed) + 1,
+            timestamp: Utc::now(),
+            service: service.into(),
+            level: level.into(),
+            client,
+            message: message.into(),
+        };
+        {
+            let mut logs = self.events.write().await;
+            if logs.len() >= 400 {
+                logs.pop_front();
+            }
+            logs.push_back(ev.clone());
+        }
+        let _ = self.event_tx.send(WsBroadcastMsg::Event(ev));
+    }
+
+    pub async fn record_dns_query(
+        &self,
+        client_ip: String,
+        qname: String,
+        qtype: String,
+        status: String,
+        answer: String,
+        latency_us: u64,
+    ) {
+        let entry = DnsQueryLogEntry {
+            id: self.counters.dns_log_seq.fetch_add(1, Ordering::Relaxed) + 1,
+            timestamp: Utc::now(),
+            client_ip,
+            qname,
+            qtype,
+            status,
+            answer,
+            latency_us,
+        };
+        {
+            let mut logs = self.dns_logs.write().await;
+            if logs.len() >= 400 {
+                logs.pop_front();
+            }
+            logs.push_back(entry.clone());
+        }
+        let _ = self.event_tx.send(WsBroadcastMsg::DnsQuery(entry));
+    }
+
+    pub async fn register_transfer(&self, transfer: ActiveTransfer) {
+        let mut t = self.transfers.write().await;
+        t.push(transfer);
+    }
+
+    pub async fn update_transfer(&self, id: &str, bytes_transferred: u64) {
+        let mut t = self.transfers.write().await;
+        if let Some(entry) = t.iter_mut().find(|x| x.id == id) {
+            entry.bytes_transferred = bytes_transferred;
+        }
+    }
+
+    pub async fn finish_transfer(&self, id: &str) {
+        let mut t = self.transfers.write().await;
+        t.retain(|x| x.id != id);
+    }
+
+    pub async fn metrics_snapshot(&self) -> MetricsSnapshot {
+        let (tx_bps, rx_bps) = *self.last_rates.read().await;
+        let active_leases = self.leases.active_count().await;
+        MetricsSnapshot {
+            uptime_secs: (Utc::now() - self.started_at).num_seconds().max(0) as u64,
+            http_requests: self.counters.http_requests.load(Ordering::Relaxed),
+            webdav_requests: self.counters.webdav_requests.load(Ordering::Relaxed),
+            ftp_commands: self.counters.ftp_commands.load(Ordering::Relaxed),
+            ftp_active_sessions: self.counters.ftp_active_sessions.load(Ordering::Relaxed),
+            tftp_transfers: self.counters.tftp_transfers.load(Ordering::Relaxed),
+            dns_queries: self.counters.dns_queries.load(Ordering::Relaxed),
+            dns_cache_hits: self.counters.dns_cache_hits.load(Ordering::Relaxed),
+            dns_blocked: self.counters.dns_blocked.load(Ordering::Relaxed),
+            dhcp_packets: self.counters.dhcp_packets.load(Ordering::Relaxed),
+            dhcp_active_leases: active_leases,
+            netboot_boots: self.counters.netboot_boots.load(Ordering::Relaxed),
+            bytes_tx: self.counters.bytes_tx.load(Ordering::Relaxed),
+            bytes_rx: self.counters.bytes_rx.load(Ordering::Relaxed),
+            tx_bps,
+            rx_bps,
+        }
+    }
+
+    pub async fn save_config(&self) -> anyhow::Result<()> {
+        let cfg = self.config.read().await.clone();
+        cfg.ensure_directories()?;
+        cfg.save(&self.config_path)?;
+        let snap = Arc::new(FastDhcpSnapshot::from_config(&cfg));
+        *self.dhcp_snapshot.write().unwrap() = snap;
+        Ok(())
+    }
+
+    /// Background ticker computing bytes/sec throughput and pushing live metrics snapshots over WebSocket.
+    pub fn spawn_metrics_ticker(state: Arc<Self>) {
+        tokio::spawn(async move {
+            let mut prev_tx = 0u64;
+            let mut prev_rx = 0u64;
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            loop {
+                interval.tick().await;
+                let cur_tx = state.counters.bytes_tx.load(Ordering::Relaxed);
+                let cur_rx = state.counters.bytes_rx.load(Ordering::Relaxed);
+                let tx_bps = cur_tx.saturating_sub(prev_tx);
+                let rx_bps = cur_rx.saturating_sub(prev_rx);
+                prev_tx = cur_tx;
+                prev_rx = cur_rx;
+                *state.last_rates.write().await = (tx_bps, rx_bps);
+                let snap = state.metrics_snapshot().await;
+                let _ = state.event_tx.send(WsBroadcastMsg::Metrics(snap));
+            }
+        });
+    }
+}

@@ -1,0 +1,1533 @@
+use crate::config::AppConfig;
+use crate::net_utils::{bind_udp_socket, format_mac_bytes, parse_mac_bytes};
+use crate::state::AppState;
+use crate::supervisor::ServiceKind;
+use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock as StdRwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{watch, Notify};
+
+pub const DHCP_MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
+
+pub const DHCP_DISCOVER: u8 = 1;
+pub const DHCP_OFFER: u8 = 2;
+pub const DHCP_REQUEST: u8 = 3;
+pub const DHCP_DECLINE: u8 = 4;
+pub const DHCP_ACK: u8 = 5;
+pub const DHCP_NAK: u8 = 6;
+pub const DHCP_RELEASE: u8 = 7;
+pub const DHCP_INFORM: u8 = 8;
+
+#[inline(always)]
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DhcpLease {
+    pub mac: String,
+    pub ip: String,
+    pub hostname: String,
+    pub expires_at: DateTime<Utc>,
+    pub is_static: bool,
+    pub vendor_class: Option<String>,
+    pub client_arch: Option<String>,
+    pub last_seen: DateTime<Utc>,
+}
+
+/// Compact cache-friendly in-memory lease record (zero String formatting on hot path).
+#[derive(Debug, Clone)]
+struct FastLease {
+    mac: [u8; 6],
+    ip_u32: u32,
+    hostname: String,
+    expires_epoch: i64,
+    is_static: bool,
+    vendor_class: Option<String>,
+    client_arch_code: Option<u16>,
+    last_seen_epoch: i64,
+}
+
+impl FastLease {
+    fn to_dto(&self) -> DhcpLease {
+        DhcpLease {
+            mac: format_mac_bytes(&self.mac),
+            ip: Ipv4Addr::from(self.ip_u32).to_string(),
+            hostname: self.hostname.clone(),
+            expires_at: Utc
+                .timestamp_opt(self.expires_epoch, 0)
+                .single()
+                .unwrap_or_else(Utc::now),
+            is_static: self.is_static,
+            vendor_class: self.vendor_class.clone(),
+            client_arch: self.client_arch_code.map(|a| arch_label(Some(a))),
+            last_seen: Utc
+                .timestamp_opt(self.last_seen_epoch, 0)
+                .single()
+                .unwrap_or_else(Utc::now),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StaticReservationFast {
+    pub ip: Ipv4Addr,
+    pub hostname: String,
+}
+
+/// Immutable, pre-compiled DHCP configuration snapshot for zero-allocation sub-microsecond hot-path reads.
+#[derive(Debug, Clone)]
+pub struct FastDhcpSnapshot {
+    pub server_ip: Ipv4Addr,
+    pub server_ip_str: String,
+    pub pool_start_u32: u32,
+    pub pool_end_u32: u32,
+    pub lease_time_secs: u32,
+    pub pxe_enabled: bool,
+    pub uefi_http_boot_enabled: bool,
+    pub bios_bootfile: String,
+    pub uefi_x64_bootfile: String,
+    pub uefi_ia32_bootfile: String,
+    pub uefi_arm64_bootfile: String,
+    pub http_base_url: String,
+    pub common_opts_with_lease: Vec<u8>,
+    pub common_opts_no_lease: Vec<u8>,
+    pub res_by_mac: HashMap<[u8; 6], StaticReservationFast>,
+    pub reserved_ips: HashSet<u32>,
+}
+
+impl FastDhcpSnapshot {
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        let server_ip: Ipv4Addr = cfg
+            .dhcp
+            .server_ip
+            .parse()
+            .or_else(|_| cfg.general.advertise_ip.parse())
+            .unwrap_or(Ipv4Addr::LOCALHOST);
+        let pool_start_u32 = cfg
+            .dhcp
+            .pool_start
+            .parse::<Ipv4Addr>()
+            .map(u32::from)
+            .unwrap_or(0);
+        let pool_end_u32 = cfg
+            .dhcp
+            .pool_end
+            .parse::<Ipv4Addr>()
+            .map(u32::from)
+            .unwrap_or(0);
+
+        let mut common_with_lease = Vec::with_capacity(96);
+        let mut common_no_lease = Vec::with_capacity(64);
+
+        let push_opt = |buf: &mut Vec<u8>, code: u8, val: &[u8]| {
+            if val.len() <= 255 {
+                buf.push(code);
+                buf.push(val.len() as u8);
+                buf.extend_from_slice(val);
+            }
+        };
+
+        // Option 54: Server Identifier
+        push_opt(&mut common_with_lease, 54, &server_ip.octets());
+        push_opt(&mut common_no_lease, 54, &server_ip.octets());
+
+        // Options 51, 58, 59: Lease, T1, T2
+        push_opt(&mut common_with_lease, 51, &cfg.dhcp.lease_time_secs.to_be_bytes());
+        push_opt(
+            &mut common_with_lease,
+            58,
+            &(cfg.dhcp.lease_time_secs / 2).to_be_bytes(),
+        );
+        push_opt(
+            &mut common_with_lease,
+            59,
+            &((cfg.dhcp.lease_time_secs * 7) / 8).to_be_bytes(),
+        );
+
+        // Option 1: Subnet Mask
+        if let Ok(mask) = cfg.dhcp.subnet_mask.parse::<Ipv4Addr>() {
+            push_opt(&mut common_with_lease, 1, &mask.octets());
+            push_opt(&mut common_no_lease, 1, &mask.octets());
+        }
+        // Option 3: Router
+        if let Ok(gw) = cfg.dhcp.router.parse::<Ipv4Addr>() {
+            push_opt(&mut common_with_lease, 3, &gw.octets());
+            push_opt(&mut common_no_lease, 3, &gw.octets());
+        }
+        // Option 6: DNS Servers
+        let mut dns_bytes = Vec::new();
+        for s in &cfg.dhcp.dns_servers {
+            if let Ok(ip) = s.parse::<Ipv4Addr>() {
+                dns_bytes.extend_from_slice(&ip.octets());
+            }
+        }
+        if !dns_bytes.is_empty() {
+            push_opt(&mut common_with_lease, 6, &dns_bytes);
+            push_opt(&mut common_no_lease, 6, &dns_bytes);
+        }
+        // Option 15: Domain Name
+        let dom = cfg.dhcp.domain_name.trim();
+        if !dom.is_empty() {
+            push_opt(&mut common_with_lease, 15, dom.as_bytes());
+            push_opt(&mut common_no_lease, 15, dom.as_bytes());
+        }
+
+        let mut res_by_mac = HashMap::with_capacity(cfg.dhcp.reservations.len());
+        let mut reserved_ips = HashSet::with_capacity(cfg.dhcp.reservations.len());
+        for r in &cfg.dhcp.reservations {
+            if let (Some(mac_b), Ok(ip)) = (parse_mac_bytes(&r.mac), r.ip.parse::<Ipv4Addr>()) {
+                res_by_mac.insert(
+                    mac_b,
+                    StaticReservationFast {
+                        ip,
+                        hostname: r.hostname.clone(),
+                    },
+                );
+                reserved_ips.insert(u32::from(ip));
+            }
+        }
+
+        Self {
+            server_ip,
+            server_ip_str: server_ip.to_string(),
+            pool_start_u32,
+            pool_end_u32,
+            lease_time_secs: cfg.dhcp.lease_time_secs,
+            pxe_enabled: cfg.dhcp.pxe_enabled,
+            uefi_http_boot_enabled: cfg.netboot.uefi_http_boot_enabled,
+            bios_bootfile: cfg.netboot.bios_bootfile.clone(),
+            uefi_x64_bootfile: cfg.netboot.uefi_x64_bootfile.clone(),
+            uefi_ia32_bootfile: cfg.netboot.uefi_ia32_bootfile.clone(),
+            uefi_arm64_bootfile: cfg.netboot.uefi_arm64_bootfile.clone(),
+            http_base_url: cfg.effective_http_base_url(),
+            common_opts_with_lease: common_with_lease,
+            common_opts_no_lease: common_no_lease,
+            res_by_mac,
+            reserved_ips,
+        }
+    }
+}
+
+struct LeaseTable {
+    by_mac: HashMap<[u8; 6], FastLease>,
+    ip_to_mac: HashMap<u32, [u8; 6]>,
+    hostname_to_ip: HashMap<String, Ipv4Addr>,
+    ip_to_hostname: HashMap<u32, String>,
+    next_cursor: u32,
+}
+
+impl LeaseTable {
+    fn new() -> Self {
+        Self {
+            by_mac: HashMap::with_capacity(1024),
+            ip_to_mac: HashMap::with_capacity(1024),
+            hostname_to_ip: HashMap::with_capacity(1024),
+            ip_to_hostname: HashMap::with_capacity(1024),
+            next_cursor: 0,
+        }
+    }
+
+    fn insert_record(&mut self, rec: FastLease) {
+        if let Some(prev) = self.by_mac.insert(rec.mac, rec.clone()) {
+            if prev.ip_u32 != rec.ip_u32 {
+                if self.ip_to_mac.get(&prev.ip_u32) == Some(&rec.mac) {
+                    self.ip_to_mac.remove(&prev.ip_u32);
+                }
+                self.ip_to_hostname.remove(&prev.ip_u32);
+            }
+            if !prev.hostname.is_empty() && prev.hostname != rec.hostname {
+                self.hostname_to_ip.remove(&prev.hostname.to_lowercase());
+            }
+        }
+        self.ip_to_mac.insert(rec.ip_u32, rec.mac);
+        if !rec.hostname.is_empty() {
+            self.hostname_to_ip
+                .insert(rec.hostname.to_lowercase(), Ipv4Addr::from(rec.ip_u32));
+            self.ip_to_hostname.insert(rec.ip_u32, rec.hostname);
+        }
+    }
+
+    fn remove_mac(&mut self, mac: [u8; 6]) -> bool {
+        if let Some(prev) = self.by_mac.remove(&mac) {
+            if self.ip_to_mac.get(&prev.ip_u32) == Some(&mac) {
+                self.ip_to_mac.remove(&prev.ip_u32);
+            }
+            self.ip_to_hostname.remove(&prev.ip_u32);
+            if !prev.hostname.is_empty() {
+                self.hostname_to_ip.remove(&prev.hostname.to_lowercase());
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// High-concurrency O(1) lease store with debounced background disk persistence.
+pub struct DhcpLeaseStore {
+    file_path: PathBuf,
+    table: StdRwLock<LeaseTable>,
+    dirty: AtomicBool,
+    persist_notify: Notify,
+}
+
+impl DhcpLeaseStore {
+    pub fn load_or_new(file_path: PathBuf) -> Self {
+        let mut table = LeaseTable::new();
+        if file_path.exists() {
+            if let Ok(s) = std::fs::read_to_string(&file_path) {
+                if let Ok(list) = serde_json::from_str::<Vec<DhcpLease>>(&s) {
+                    for l in list {
+                        if let (Some(mac), Ok(ip)) = (parse_mac_bytes(&l.mac), l.ip.parse::<Ipv4Addr>()) {
+                            table.insert_record(FastLease {
+                                mac,
+                                ip_u32: u32::from(ip),
+                                hostname: l.hostname,
+                                expires_epoch: l.expires_at.timestamp(),
+                                is_static: l.is_static,
+                                vendor_class: l.vendor_class,
+                                client_arch_code: None,
+                                last_seen_epoch: l.last_seen.timestamp(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            file_path,
+            table: StdRwLock::new(table),
+            dirty: AtomicBool::new(false),
+            persist_notify: Notify::new(),
+        }
+    }
+
+    /// Spawns a single background debounced persister so disk I/O NEVER blocks DHCP packets.
+    pub fn spawn_background_persister(store: Arc<Self>) {
+        tokio::spawn(async move {
+            loop {
+                store.persist_notify.notified().await;
+                // Coalesce bursts (e.g. 10,000 DHCP ACKs -> 1 single atomic disk write!)
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if store.dirty.swap(false, Ordering::AcqRel) {
+                    store.flush_to_disk_async().await;
+                }
+            }
+        });
+    }
+
+    pub async fn flush_to_disk_async(&self) {
+        let snapshot = self.snapshot_dtos();
+        let path = self.file_path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(p) = path.parent() {
+                let _ = std::fs::create_dir_all(p);
+            }
+            if let Ok(json) = serde_json::to_string(&snapshot) {
+                let tmp = path.with_extension("json.tmp");
+                if std::fs::write(&tmp, json).is_ok() {
+                    let _ = std::fs::rename(&tmp, &path);
+                }
+            }
+        })
+        .await;
+    }
+
+    fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
+        self.persist_notify.notify_one();
+    }
+
+    fn snapshot_dtos(&self) -> Vec<DhcpLease> {
+        let now = unix_now_secs();
+        let guard = self.table.read().unwrap();
+        guard
+            .by_mac
+            .values()
+            .filter(|l| l.is_static || l.expires_epoch > now)
+            .map(FastLease::to_dto)
+            .collect()
+    }
+
+    pub async fn list(&self) -> Vec<DhcpLease> {
+        let mut list = self.snapshot_dtos();
+        list.sort_by_key(|l| l.ip.parse::<Ipv4Addr>().map(u32::from).unwrap_or(u32::MAX));
+        list
+    }
+
+    /// Fast server-side search & pagination for handling 10,000+ leases effortlessly in the Web UI.
+    pub fn search_paginated(&self, query: &str, offset: usize, limit: usize) -> (usize, Vec<DhcpLease>) {
+        let now = unix_now_secs();
+        let q = query.trim().to_lowercase();
+        let guard = self.table.read().unwrap();
+        let mut matched: Vec<&FastLease> = guard
+            .by_mac
+            .values()
+            .filter(|l| l.is_static || l.expires_epoch > now)
+            .filter(|l| {
+                if q.is_empty() {
+                    return true;
+                }
+                let ip_s = Ipv4Addr::from(l.ip_u32).to_string();
+                let mac_s = format_mac_bytes(&l.mac);
+                ip_s.contains(&q)
+                    || mac_s.contains(&q)
+                    || l.hostname.to_lowercase().contains(&q)
+                    || l.vendor_class
+                        .as_deref()
+                        .map(|v| v.to_lowercase().contains(&q))
+                        .unwrap_or(false)
+            })
+            .collect();
+        matched.sort_by_key(|l| l.ip_u32);
+        let total = matched.len();
+        let items = matched
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(FastLease::to_dto)
+            .collect();
+        (total, items)
+    }
+
+    pub async fn active_count(&self) -> usize {
+        self.active_count_fast()
+    }
+
+    #[inline]
+    pub fn active_count_fast(&self) -> usize {
+        let now = unix_now_secs();
+        let guard = self.table.read().unwrap();
+        guard
+            .by_mac
+            .values()
+            .filter(|l| l.is_static || l.expires_epoch > now)
+            .count()
+    }
+
+    pub async fn upsert(&self, lease: DhcpLease) {
+        if let (Some(mac), Ok(ip)) = (parse_mac_bytes(&lease.mac), lease.ip.parse::<Ipv4Addr>()) {
+            let mut guard = self.table.write().unwrap();
+            guard.insert_record(FastLease {
+                mac,
+                ip_u32: u32::from(ip),
+                hostname: lease.hostname,
+                expires_epoch: lease.expires_at.timestamp(),
+                is_static: lease.is_static,
+                vendor_class: lease.vendor_class,
+                client_arch_code: None,
+                last_seen_epoch: lease.last_seen.timestamp(),
+            });
+            drop(guard);
+            self.mark_dirty();
+        }
+    }
+
+    #[inline]
+    fn upsert_fast(
+        &self,
+        mac: [u8; 6],
+        ip: Ipv4Addr,
+        hostname: String,
+        expires_epoch: i64,
+        is_static: bool,
+        vendor_class: Option<String>,
+        client_arch_code: Option<u16>,
+        now_secs: i64,
+    ) {
+        let mut guard = self.table.write().unwrap();
+        guard.insert_record(FastLease {
+            mac,
+            ip_u32: u32::from(ip),
+            hostname,
+            expires_epoch,
+            is_static,
+            vendor_class,
+            client_arch_code,
+            last_seen_epoch: now_secs,
+        });
+        drop(guard);
+        self.mark_dirty();
+    }
+
+    pub async fn remove_mac(&self, mac: &str) -> bool {
+        if let Some(mac_b) = parse_mac_bytes(mac) {
+            self.remove_mac_fast(mac_b)
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn remove_mac_fast(&self, mac: [u8; 6]) -> bool {
+        let removed = self.table.write().unwrap().remove_mac(mac);
+        if removed {
+            self.mark_dirty();
+        }
+        removed
+    }
+
+    /// Amortized O(1) IP allocation using dual hash indices + rotating pool cursor.
+    /// Safe and blazingly fast even with 65,000+ active clients.
+    #[inline]
+    pub fn allocate_ip_fast(
+        &self,
+        mac: [u8; 6],
+        requested: Option<Ipv4Addr>,
+        snap: &FastDhcpSnapshot,
+        now_secs: i64,
+    ) -> Option<(Ipv4Addr, bool)> {
+        // 1. O(1) static reservation lookup
+        if let Some(res) = snap.res_by_mac.get(&mac) {
+            return Some((res.ip, true));
+        }
+
+        let start_u = snap.pool_start_u32;
+        let end_u = snap.pool_end_u32;
+        if start_u == 0 || start_u > end_u {
+            return None;
+        }
+
+        // Fast read-lock path for existing leases and free requested IPs
+        {
+            let guard = self.table.read().unwrap();
+
+            // 2. O(1) existing lease for same MAC
+            if let Some(existing) = guard.by_mac.get(&mac) {
+                let ip_u = existing.ip_u32;
+                if ip_u >= start_u && ip_u <= end_u && !snap.reserved_ips.contains(&ip_u) {
+                    return Some((Ipv4Addr::from(ip_u), false));
+                }
+            }
+
+            // 3. O(1) honor client's requested IP if inside pool and free/expired
+            if let Some(req) = requested {
+                let req_u = u32::from(req);
+                if req_u >= start_u && req_u <= end_u && !snap.reserved_ips.contains(&req_u) {
+                    let free = match guard.ip_to_mac.get(&req_u) {
+                        None => true,
+                        Some(owner_mac) => {
+                            *owner_mac == mac
+                                || guard
+                                    .by_mac
+                                    .get(owner_mac)
+                                    .map(|l| !l.is_static && l.expires_epoch <= now_secs)
+                                    .unwrap_or(true)
+                        }
+                    };
+                    if free {
+                        return Some((req, false));
+                    }
+                }
+            }
+        }
+
+        // 4. Amortized O(1) rotating cursor allocation across [start_u..=end_u]
+        let mut guard = self.table.write().unwrap();
+        let pool_size = end_u - start_u + 1;
+        let mut cur = if guard.next_cursor >= start_u && guard.next_cursor <= end_u {
+            guard.next_cursor
+        } else {
+            start_u
+        };
+
+        for _ in 0..pool_size {
+            let cand = cur;
+            cur = if cur >= end_u { start_u } else { cur + 1 };
+
+            if snap.reserved_ips.contains(&cand) {
+                continue;
+            }
+            let usable = match guard.ip_to_mac.get(&cand) {
+                None => true,
+                Some(owner_mac) => {
+                    *owner_mac == mac
+                        || guard
+                            .by_mac
+                            .get(owner_mac)
+                            .map(|l| !l.is_static && l.expires_epoch <= now_secs)
+                            .unwrap_or(true)
+                }
+            };
+            if usable {
+                guard.next_cursor = cur;
+                return Some((Ipv4Addr::from(cand), false));
+            }
+        }
+
+        None
+    }
+
+    pub async fn lookup_hostname(&self, qname_lower: &str, local_domain: &str) -> Option<Ipv4Addr> {
+        let guard = self.table.read().unwrap();
+        let lookup_key = if !local_domain.is_empty() {
+            qname_lower
+                .strip_suffix(&format!(".{}", local_domain))
+                .unwrap_or(qname_lower)
+        } else {
+            qname_lower
+        };
+        if let Some(&ip) = guard.hostname_to_ip.get(lookup_key) {
+            let ip_u = u32::from(ip);
+            if let Some(mac) = guard.ip_to_mac.get(&ip_u) {
+                if let Some(lease) = guard.by_mac.get(mac) {
+                    if lease.is_static || lease.expires_epoch > unix_now_secs() {
+                        return Some(ip);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub async fn lookup_ip_hostname(&self, ip: Ipv4Addr) -> Option<String> {
+        let guard = self.table.read().unwrap();
+        let ip_u = u32::from(ip);
+        if let Some(mac) = guard.ip_to_mac.get(&ip_u) {
+            if let Some(lease) = guard.by_mac.get(mac) {
+                if lease.is_static || lease.expires_epoch > unix_now_secs() {
+                    return guard.ip_to_hostname.get(&ip_u).cloned();
+                }
+            }
+        }
+        None
+    }
+}
+
+// ============================================================================
+// Zero-Allocation Stack DHCPv4 Request Parser
+// ============================================================================
+
+struct FastDhcpRequest<'a> {
+    htype: u8,
+    hlen: u8,
+    xid: [u8; 4],
+    flags: [u8; 2],
+    ciaddr: Ipv4Addr,
+    giaddr: Ipv4Addr,
+    chaddr: [u8; 16],
+    mac: [u8; 6],
+    msg_type: u8,
+    requested_ip: Option<Ipv4Addr>,
+    server_id: Option<Ipv4Addr>,
+    hostname: &'a [u8],
+    vendor_class: &'a [u8],
+    user_class: &'a [u8],
+    client_arch: Option<u16>,
+    client_uuid: &'a [u8],
+    has_ipxe_opt175: bool,
+}
+
+impl<'a> FastDhcpRequest<'a> {
+    #[inline]
+    fn parse(raw: &'a [u8]) -> Option<Self> {
+        if raw.len() < 240 || raw[0] != 1 || raw[236..240] != DHCP_MAGIC_COOKIE {
+            return None;
+        }
+        let mut xid = [0u8; 4];
+        xid.copy_from_slice(&raw[4..8]);
+        let mut flags = [0u8; 2];
+        flags.copy_from_slice(&raw[10..12]);
+        let ciaddr = Ipv4Addr::new(raw[12], raw[13], raw[14], raw[15]);
+        let giaddr = Ipv4Addr::new(raw[24], raw[25], raw[26], raw[27]);
+        let mut chaddr = [0u8; 16];
+        chaddr.copy_from_slice(&raw[28..44]);
+        let mac = [raw[28], raw[29], raw[30], raw[31], raw[32], raw[33]];
+
+        let mut msg_type = 0u8;
+        let mut requested_ip = None;
+        let mut server_id = None;
+        let mut hostname: &'a [u8] = &[];
+        let mut vendor_class: &'a [u8] = &[];
+        let mut user_class: &'a [u8] = &[];
+        let mut client_arch = None;
+        let mut client_uuid: &'a [u8] = &[];
+        let mut has_ipxe_opt175 = false;
+
+        let mut idx = 240;
+        let len = raw.len();
+        while idx < len {
+            let code = raw[idx];
+            idx += 1;
+            if code == 0 {
+                continue;
+            }
+            if code == 255 {
+                break;
+            }
+            if idx >= len {
+                break;
+            }
+            let olen = raw[idx] as usize;
+            idx += 1;
+            if idx + olen > len {
+                break;
+            }
+            let val = &raw[idx..idx + olen];
+            match code {
+                53 if olen >= 1 => msg_type = val[0],
+                50 if olen == 4 => requested_ip = Some(Ipv4Addr::new(val[0], val[1], val[2], val[3])),
+                54 if olen == 4 => server_id = Some(Ipv4Addr::new(val[0], val[1], val[2], val[3])),
+                12 => hostname = val,
+                60 => vendor_class = val,
+                77 => user_class = val,
+                93 if olen >= 2 => client_arch = Some(u16::from_be_bytes([val[0], val[1]])),
+                97 => client_uuid = val,
+                175 => has_ipxe_opt175 = true,
+                _ => {}
+            }
+            idx += olen;
+        }
+
+        if msg_type == 0 {
+            return None;
+        }
+
+        Some(Self {
+            htype: raw[1],
+            hlen: raw[2],
+            xid,
+            flags,
+            ciaddr,
+            giaddr,
+            chaddr,
+            mac,
+            msg_type,
+            requested_ip,
+            server_id,
+            hostname,
+            vendor_class,
+            user_class,
+            client_arch,
+            client_uuid,
+            has_ipxe_opt175,
+        })
+    }
+
+    #[inline]
+    fn is_ipxe(&self) -> bool {
+        self.has_ipxe_opt175 || self.user_class.windows(4).any(|w| w == b"iPXE")
+    }
+
+    #[inline]
+    fn is_uefi_http_boot(&self) -> bool {
+        self.vendor_class.starts_with(b"HTTPClient")
+    }
+
+    #[inline]
+    fn is_pxe_client(&self) -> bool {
+        self.vendor_class.starts_with(b"PXEClient")
+            || self.vendor_class.starts_with(b"HTTPClient")
+            || self.client_arch.is_some()
+            || self.is_ipxe()
+    }
+
+    #[inline]
+    fn broadcast_flag(&self) -> bool {
+        (self.flags[0] & 0x80) != 0
+    }
+}
+
+// ============================================================================
+// Public Inspection / Testable DhcpPacket Struct
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct DhcpPacket {
+    pub op: u8,
+    pub htype: u8,
+    pub hlen: u8,
+    pub hops: u8,
+    pub xid: u32,
+    pub secs: u16,
+    pub flags: u16,
+    pub ciaddr: Ipv4Addr,
+    pub yiaddr: Ipv4Addr,
+    pub siaddr: Ipv4Addr,
+    pub giaddr: Ipv4Addr,
+    pub chaddr: [u8; 16],
+    pub sname: [u8; 64],
+    pub file: [u8; 128],
+    pub options: HashMap<u8, Vec<u8>>,
+}
+
+impl DhcpPacket {
+    pub fn parse(raw: &[u8]) -> Result<Self> {
+        if raw.len() < 240 {
+            return Err(anyhow!("DHCP packet too short ({} bytes)", raw.len()));
+        }
+        if raw[236..240] != DHCP_MAGIC_COOKIE {
+            return Err(anyhow!("Invalid DHCP magic cookie"));
+        }
+        let mut chaddr = [0u8; 16];
+        chaddr.copy_from_slice(&raw[28..44]);
+        let mut sname = [0u8; 64];
+        sname.copy_from_slice(&raw[44..108]);
+        let mut file = [0u8; 128];
+        file.copy_from_slice(&raw[108..236]);
+
+        let mut options = HashMap::new();
+        let mut idx = 240;
+        while idx < raw.len() {
+            let code = raw[idx];
+            idx += 1;
+            if code == 0 {
+                continue;
+            }
+            if code == 255 {
+                break;
+            }
+            if idx >= raw.len() {
+                break;
+            }
+            let len = raw[idx] as usize;
+            idx += 1;
+            if idx + len > raw.len() {
+                break;
+            }
+            options.insert(code, raw[idx..idx + len].to_vec());
+            idx += len;
+        }
+
+        Ok(Self {
+            op: raw[0],
+            htype: raw[1],
+            hlen: raw[2],
+            hops: raw[3],
+            xid: u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            secs: u16::from_be_bytes([raw[8], raw[9]]),
+            flags: u16::from_be_bytes([raw[10], raw[11]]),
+            ciaddr: Ipv4Addr::new(raw[12], raw[13], raw[14], raw[15]),
+            yiaddr: Ipv4Addr::new(raw[16], raw[17], raw[18], raw[19]),
+            siaddr: Ipv4Addr::new(raw[20], raw[21], raw[22], raw[23]),
+            giaddr: Ipv4Addr::new(raw[24], raw[25], raw[26], raw[27]),
+            chaddr,
+            sname,
+            file,
+            options,
+        })
+    }
+
+    pub fn serialize(&self, ordered_opts: &[(u8, Vec<u8>)]) -> Vec<u8> {
+        let mut out = vec![0u8; 240];
+        out[0] = self.op;
+        out[1] = self.htype;
+        out[2] = self.hlen;
+        out[3] = self.hops;
+        out[4..8].copy_from_slice(&self.xid.to_be_bytes());
+        out[8..10].copy_from_slice(&self.secs.to_be_bytes());
+        out[10..12].copy_from_slice(&self.flags.to_be_bytes());
+        out[12..16].copy_from_slice(&self.ciaddr.octets());
+        out[16..20].copy_from_slice(&self.yiaddr.octets());
+        out[20..24].copy_from_slice(&self.siaddr.octets());
+        out[24..28].copy_from_slice(&self.giaddr.octets());
+        out[28..44].copy_from_slice(&self.chaddr);
+        out[44..108].copy_from_slice(&self.sname);
+        out[108..236].copy_from_slice(&self.file);
+        out[236..240].copy_from_slice(&DHCP_MAGIC_COOKIE);
+
+        for (code, val) in ordered_opts {
+            if val.len() > 255 {
+                continue;
+            }
+            out.push(*code);
+            out.push(val.len() as u8);
+            out.extend_from_slice(val);
+        }
+        out.push(255);
+        if out.len() < 300 {
+            out.resize(300, 0);
+        }
+        out
+    }
+
+    pub fn msg_type(&self) -> Option<u8> {
+        self.options.get(&53).and_then(|v| v.first().copied())
+    }
+}
+
+pub fn arch_label(arch: Option<u16>) -> String {
+    match arch {
+        Some(0x0000) => "BIOS x86".to_string(),
+        Some(0x0006) => "UEFI IA32".to_string(),
+        Some(0x0007) | Some(0x0009) => "UEFI x86_64".to_string(),
+        Some(0x000B) => "UEFI ARM64".to_string(),
+        Some(0x0010) => "UEFI x64 HTTPBoot".to_string(),
+        Some(0x0013) => "UEFI ARM64 HTTPBoot".to_string(),
+        Some(other) => format!("Arch 0x{:04x}", other),
+        None => "Unknown".to_string(),
+    }
+}
+
+#[inline]
+fn write_stack_header(
+    out: &mut [u8; 576],
+    req: &FastDhcpRequest<'_>,
+    ciaddr: Ipv4Addr,
+    yiaddr: Ipv4Addr,
+    siaddr: Ipv4Addr,
+    bootfile: &[u8],
+) -> usize {
+    out[..240].fill(0);
+    out[0] = 2; // BOOTREPLY
+    out[1] = req.htype;
+    out[2] = req.hlen;
+    out[4..8].copy_from_slice(&req.xid);
+    out[10..12].copy_from_slice(&req.flags);
+    out[12..16].copy_from_slice(&ciaddr.octets());
+    out[16..20].copy_from_slice(&yiaddr.octets());
+    out[20..24].copy_from_slice(&siaddr.octets());
+    out[24..28].copy_from_slice(&req.giaddr.octets());
+    out[28..44].copy_from_slice(&req.chaddr);
+    let flen = bootfile.len().min(127);
+    if flen > 0 {
+        out[108..108 + flen].copy_from_slice(&bootfile[..flen]);
+    }
+    out[236..240].copy_from_slice(&DHCP_MAGIC_COOKIE);
+    240
+}
+
+#[inline(always)]
+fn push_stack_opt(out: &mut [u8; 576], pos: &mut usize, code: u8, val: &[u8]) {
+    let need = 2 + val.len();
+    if val.len() <= 255 && *pos + need < 575 {
+        out[*pos] = code;
+        out[*pos + 1] = val.len() as u8;
+        out[*pos + 2..*pos + need].copy_from_slice(val);
+        *pos += need;
+    }
+}
+
+#[inline(always)]
+fn finish_stack_packet(out: &mut [u8; 576], mut pos: usize) -> usize {
+    out[pos] = 255;
+    pos += 1;
+    if pos < 300 {
+        out[pos..300].fill(0);
+        pos = 300;
+    }
+    pos
+}
+
+fn resolve_pxe_target_fast(
+    snap: &FastDhcpSnapshot,
+    req: &FastDhcpRequest<'_>,
+) -> (String, Ipv4Addr, Option<&'static [u8]>) {
+    if req.is_ipxe() {
+        let mac = format_mac_bytes(&req.mac);
+        let arch_code = req.client_arch.unwrap_or(0);
+        let url = format!("{}/netboot/boot.ipxe?mac={}&arch={}", snap.http_base_url, mac, arch_code);
+        return (url, snap.server_ip, None);
+    }
+
+    let efi_file = match req.client_arch {
+        Some(0x0006) => snap.uefi_ia32_bootfile.as_str(),
+        Some(0x000B) | Some(0x0013) => snap.uefi_arm64_bootfile.as_str(),
+        Some(0x0007) | Some(0x0009) | Some(0x0010) => snap.uefi_x64_bootfile.as_str(),
+        _ => snap.bios_bootfile.as_str(),
+    };
+
+    if req.is_uefi_http_boot() && snap.uefi_http_boot_enabled {
+        let url = format!("{}/bootloaders/{}", snap.http_base_url, efi_file.trim_start_matches('/'));
+        return (url, snap.server_ip, Some(b"HTTPClient"));
+    }
+
+    (efi_file.to_string(), snap.server_ip, Some(b"PXEClient"))
+}
+
+static LAST_DHCP_LOG_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Non-blocking rate-limited telemetry logger (~50 events/sec max) so storms never touch async locks.
+#[inline]
+fn maybe_log_dhcp_event(state: &Arc<AppState>, service: &'static str, mac: [u8; 6], msg_fn: impl FnOnce() -> String) {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let prev = LAST_DHCP_LOG_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) >= 20
+        && LAST_DHCP_LOG_MS
+            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let st = state.clone();
+        let mac_s = format_mac_bytes(&mac);
+        let msg = msg_fn();
+        tokio::spawn(async move {
+            st.emit_event(service, "info", Some(mac_s), msg).await;
+        });
+    }
+}
+
+/// ULTRAFAST zero-allocation wire-to-wire DHCPv4 + ProxyDHCP packet processor.
+/// Writes the reply directly into `out_buf` and returns `(reply_len, reply_target)`.
+#[inline]
+pub fn process_dhcp_wire(
+    state: &Arc<AppState>,
+    raw: &[u8],
+    peer: SocketAddr,
+    proxy_only: bool,
+    from_proxy_port: bool,
+    out_buf: &mut [u8; 576],
+) -> Option<(usize, SocketAddr)> {
+    let req = FastDhcpRequest::parse(raw)?;
+    state.counters.dhcp_packets.fetch_add(1, Ordering::Relaxed);
+
+    let snap = state.get_dhcp_snapshot();
+
+    // ProxyDHCP / PXE BINL path
+    if proxy_only || from_proxy_port {
+        if !snap.pxe_enabled || !req.is_pxe_client() {
+            return None;
+        }
+        let reply_type = match req.msg_type {
+            DHCP_DISCOVER => DHCP_OFFER,
+            DHCP_REQUEST => DHCP_ACK,
+            _ => return None,
+        };
+        let (bootfile, siaddr, vendor_override) = resolve_pxe_target_fast(&snap, &req);
+        let mut pos = write_stack_header(
+            out_buf,
+            &req,
+            req.ciaddr,
+            Ipv4Addr::UNSPECIFIED,
+            siaddr,
+            bootfile.as_bytes(),
+        );
+        push_stack_opt(out_buf, &mut pos, 53, &[reply_type]);
+        push_stack_opt(out_buf, &mut pos, 54, &snap.server_ip.octets());
+        if let Some(vc) = vendor_override {
+            push_stack_opt(out_buf, &mut pos, 60, vc);
+        }
+        if !req.client_uuid.is_empty() {
+            push_stack_opt(out_buf, &mut pos, 97, req.client_uuid);
+        }
+        push_stack_opt(out_buf, &mut pos, 66, snap.server_ip_str.as_bytes());
+        push_stack_opt(out_buf, &mut pos, 67, bootfile.as_bytes());
+        if vendor_override == Some(b"PXEClient") {
+            push_stack_opt(out_buf, &mut pos, 43, &[6, 1, 8, 255]);
+        }
+
+        let reply_len = finish_stack_packet(out_buf, pos);
+        let target = if from_proxy_port {
+            peer
+        } else {
+            determine_reply_dest_fast(&req, peer)
+        };
+
+        maybe_log_dhcp_event(state, "proxy_dhcp", req.mac, || {
+            format!(
+                "ProxyDHCP {} [{}] -> '{}' (next-server {})",
+                if reply_type == DHCP_OFFER { "OFFER" } else { "ACK" },
+                arch_label(req.client_arch),
+                bootfile,
+                siaddr
+            )
+        });
+        return Some((reply_len, target));
+    }
+
+    // Full DHCPv4 Server fast path
+    let now_secs = unix_now_secs();
+    match req.msg_type {
+        DHCP_DISCOVER => {
+            let (yiaddr, _) = state
+                .leases
+                .allocate_ip_fast(req.mac, req.requested_ip, &snap, now_secs)?;
+
+            let is_pxe = snap.pxe_enabled && req.is_pxe_client();
+            let (bootfile_opt, siaddr, vendor_override) = if is_pxe {
+                let (bf, si, vo) = resolve_pxe_target_fast(&snap, &req);
+                (Some(bf), si, vo)
+            } else {
+                (None, snap.server_ip, None)
+            };
+
+            let bf_bytes = bootfile_opt.as_deref().map(str::as_bytes).unwrap_or(&[]);
+            let mut pos = write_stack_header(
+                out_buf,
+                &req,
+                Ipv4Addr::UNSPECIFIED,
+                yiaddr,
+                siaddr,
+                bf_bytes,
+            );
+            push_stack_opt(out_buf, &mut pos, 53, &[DHCP_OFFER]);
+
+            // Single memcpy of all pre-serialized standard DHCP options (54, 51, 58, 59, 1, 3, 6, 15)!
+            let clen = snap.common_opts_with_lease.len();
+            if pos + clen < 575 {
+                out_buf[pos..pos + clen].copy_from_slice(&snap.common_opts_with_lease);
+                pos += clen;
+            }
+
+            if !bf_bytes.is_empty() {
+                if let Some(vc) = vendor_override {
+                    push_stack_opt(out_buf, &mut pos, 60, vc);
+                }
+                push_stack_opt(out_buf, &mut pos, 66, snap.server_ip_str.as_bytes());
+                push_stack_opt(out_buf, &mut pos, 67, bf_bytes);
+                if !req.client_uuid.is_empty() {
+                    push_stack_opt(out_buf, &mut pos, 97, req.client_uuid);
+                }
+            }
+
+            let reply_len = finish_stack_packet(out_buf, pos);
+            let target = determine_reply_dest_fast(&req, peer);
+
+            maybe_log_dhcp_event(state, "dhcp", req.mac, || {
+                format!(
+                    "DHCP OFFER {} (host='{}')",
+                    yiaddr,
+                    String::from_utf8_lossy(req.hostname).trim()
+                )
+            });
+            Some((reply_len, target))
+        }
+        DHCP_REQUEST => {
+            if let Some(target_sid) = req.server_id {
+                if target_sid != snap.server_ip {
+                    return None;
+                }
+            }
+            let req_ip = req.requested_ip.or_else(|| {
+                if !req.ciaddr.is_unspecified() {
+                    Some(req.ciaddr)
+                } else {
+                    None
+                }
+            });
+
+            let Some((yiaddr, is_static)) =
+                state.leases.allocate_ip_fast(req.mac, req_ip, &snap, now_secs)
+            else {
+                let mut pos = write_stack_header(
+                    out_buf,
+                    &req,
+                    Ipv4Addr::UNSPECIFIED,
+                    Ipv4Addr::UNSPECIFIED,
+                    Ipv4Addr::UNSPECIFIED,
+                    &[],
+                );
+                push_stack_opt(out_buf, &mut pos, 53, &[DHCP_NAK]);
+                push_stack_opt(out_buf, &mut pos, 54, &snap.server_ip.octets());
+                return Some((finish_stack_packet(out_buf, pos), determine_reply_dest_fast(&req, peer)));
+            };
+
+            if let Some(wanted) = req_ip {
+                if wanted != yiaddr {
+                    let mut pos = write_stack_header(
+                        out_buf,
+                        &req,
+                        Ipv4Addr::UNSPECIFIED,
+                        Ipv4Addr::UNSPECIFIED,
+                        Ipv4Addr::UNSPECIFIED,
+                        &[],
+                    );
+                    push_stack_opt(out_buf, &mut pos, 53, &[DHCP_NAK]);
+                    push_stack_opt(out_buf, &mut pos, 54, &snap.server_ip.octets());
+                    return Some((finish_stack_packet(out_buf, pos), determine_reply_dest_fast(&req, peer)));
+                }
+            }
+
+            let hostname = snap
+                .res_by_mac
+                .get(&req.mac)
+                .filter(|r| !r.hostname.is_empty())
+                .map(|r| r.hostname.clone())
+                .unwrap_or_else(|| String::from_utf8_lossy(req.hostname).trim().to_string());
+            let vendor_class = if req.vendor_class.is_empty() {
+                None
+            } else {
+                Some(
+                    String::from_utf8_lossy(req.vendor_class)
+                        .trim_matches('\0')
+                        .to_string(),
+                )
+            };
+
+            state.leases.upsert_fast(
+                req.mac,
+                yiaddr,
+                hostname.clone(),
+                now_secs + snap.lease_time_secs as i64,
+                is_static,
+                vendor_class,
+                req.client_arch,
+                now_secs,
+            );
+
+            let is_pxe = snap.pxe_enabled && req.is_pxe_client();
+            let (bootfile_opt, siaddr, vendor_override) = if is_pxe {
+                let (bf, si, vo) = resolve_pxe_target_fast(&snap, &req);
+                (Some(bf), si, vo)
+            } else {
+                (None, snap.server_ip, None)
+            };
+
+            let bf_bytes = bootfile_opt.as_deref().map(str::as_bytes).unwrap_or(&[]);
+            let mut pos = write_stack_header(
+                out_buf,
+                &req,
+                Ipv4Addr::UNSPECIFIED,
+                yiaddr,
+                siaddr,
+                bf_bytes,
+            );
+            push_stack_opt(out_buf, &mut pos, 53, &[DHCP_ACK]);
+
+            let clen = snap.common_opts_with_lease.len();
+            if pos + clen < 575 {
+                out_buf[pos..pos + clen].copy_from_slice(&snap.common_opts_with_lease);
+                pos += clen;
+            }
+
+            if !bf_bytes.is_empty() {
+                if let Some(vc) = vendor_override {
+                    push_stack_opt(out_buf, &mut pos, 60, vc);
+                }
+                push_stack_opt(out_buf, &mut pos, 66, snap.server_ip_str.as_bytes());
+                push_stack_opt(out_buf, &mut pos, 67, bf_bytes);
+                if !req.client_uuid.is_empty() {
+                    push_stack_opt(out_buf, &mut pos, 97, req.client_uuid);
+                }
+            }
+
+            let reply_len = finish_stack_packet(out_buf, pos);
+            let target = determine_reply_dest_fast(&req, peer);
+
+            maybe_log_dhcp_event(state, "dhcp", req.mac, || {
+                format!("DHCP ACK {} (host='{}')", yiaddr, hostname)
+            });
+            Some((reply_len, target))
+        }
+        DHCP_RELEASE | DHCP_DECLINE => {
+            state.leases.remove_mac_fast(req.mac);
+            let is_rel = req.msg_type == DHCP_RELEASE;
+            maybe_log_dhcp_event(state, "dhcp", req.mac, || {
+                if is_rel {
+                    "DHCP RELEASE processed".to_string()
+                } else {
+                    "DHCP DECLINE processed".to_string()
+                }
+            });
+            None
+        }
+        DHCP_INFORM => {
+            let mut pos = write_stack_header(
+                out_buf,
+                &req,
+                req.ciaddr,
+                Ipv4Addr::UNSPECIFIED,
+                snap.server_ip,
+                &[],
+            );
+            push_stack_opt(out_buf, &mut pos, 53, &[DHCP_ACK]);
+            let clen = snap.common_opts_no_lease.len();
+            if pos + clen < 575 {
+                out_buf[pos..pos + clen].copy_from_slice(&snap.common_opts_no_lease);
+                pos += clen;
+            }
+            Some((finish_stack_packet(out_buf, pos), determine_reply_dest_fast(&req, peer)))
+        }
+        _ => None,
+    }
+}
+
+/// Convenience wrapper for tests / inspection callers that already hold a `DhcpPacket`.
+pub async fn process_dhcp_packet(
+    state: Arc<AppState>,
+    req: &DhcpPacket,
+    proxy_only: bool,
+    from_proxy_port: bool,
+) -> Option<Vec<u8>> {
+    let opts: Vec<(u8, Vec<u8>)> = req.options.iter().map(|(&k, v)| (k, v.clone())).collect();
+    let raw = req.serialize(&opts);
+    let mut out = [0u8; 576];
+    let peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 68));
+    let (len, _) = process_dhcp_wire(&state, &raw, peer, proxy_only, from_proxy_port, &mut out)?;
+    Some(out[..len].to_vec())
+}
+
+#[inline]
+fn determine_reply_dest_fast(req: &FastDhcpRequest<'_>, peer: SocketAddr) -> SocketAddr {
+    if !req.giaddr.is_unspecified() {
+        SocketAddr::V4(SocketAddrV4::new(req.giaddr, 67))
+    } else if peer.ip().is_loopback() {
+        peer
+    } else if !req.ciaddr.is_unspecified() && !req.broadcast_flag() {
+        SocketAddr::V4(SocketAddrV4::new(req.ciaddr, 68))
+    } else {
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, 68))
+    }
+}
+
+pub async fn run_dhcp_server(
+    state: Arc<AppState>,
+    proxy_only: bool,
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let cfg = state.config.read().await.dhcp.clone();
+    run_dhcp_on_ports(state, proxy_only, 67, cfg.proxy_port, shutdown).await
+}
+
+/// Production ultra-low-latency inline DHCP/ProxyDHCP UDP engine (configurable ports for tests & benchmarks).
+pub async fn run_dhcp_on_ports(
+    state: Arc<AppState>,
+    proxy_only: bool,
+    dhcp_port: u16,
+    proxy_port: u16,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    state.refresh_dhcp_snapshot().await;
+    let cfg = state.config.read().await.dhcp.clone();
+    let kind = if proxy_only {
+        ServiceKind::ProxyDhcp
+    } else {
+        ServiceKind::Dhcp
+    };
+
+    let bind_ip: Ipv4Addr = cfg.bind_ip.parse().unwrap_or(Ipv4Addr::UNSPECIFIED);
+    let main_addr = SocketAddr::V4(SocketAddrV4::new(bind_ip, dhcp_port));
+    let main_sock = Arc::new(bind_udp_socket(main_addr, true).with_context(|| {
+        format!(
+            "Failed to bind DHCP UDP socket on {} (Tip: port 67 requires Administrator/root privileges and no conflicting DHCP service)",
+            main_addr
+        )
+    })?);
+
+    let proxy_sock = if cfg.pxe_enabled && proxy_port > 0 {
+        let p_addr = SocketAddr::V4(SocketAddrV4::new(bind_ip, proxy_port));
+        match bind_udp_socket(p_addr, true) {
+            Ok(s) => Some(Arc::new(s)),
+            Err(e) => {
+                tracing::warn!("Could not bind ProxyDHCP BINL port {}: {}", p_addr, e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let status_addr = if proxy_sock.is_some() {
+        format!("UDP :{} + :{}", dhcp_port, proxy_port)
+    } else {
+        format!("UDP :{}", dhcp_port)
+    };
+    state
+        .supervisor
+        .set_running(kind, status_addr, &state)
+        .await;
+
+    let mut proxy_handle = None;
+    if let Some(psock) = proxy_sock {
+        let st_p = state.clone();
+        let mut sd_p = shutdown.clone();
+        proxy_handle = Some(tokio::spawn(async move {
+            let mut rx_buf = [0u8; 1500];
+            let mut tx_buf = [0u8; 576];
+            loop {
+                tokio::select! {
+                    biased;
+                    recv = psock.recv_from(&mut rx_buf) => {
+                        if let Ok((len, peer)) = recv {
+                            if let Some((rlen, target)) = process_dhcp_wire(&st_p, &rx_buf[..len], peer, true, true, &mut tx_buf) {
+                                let _ = psock.send_to(&tx_buf[..rlen], target).await;
+                            }
+                        }
+                    }
+                    _ = sd_p.changed() => {
+                        if *sd_p.borrow() { break; }
+                    }
+                }
+            }
+        }));
+    }
+
+    // Tight zero-allocation hot receive/reply loop
+    let mut rx_buf = [0u8; 1500];
+    let mut tx_buf = [0u8; 576];
+    loop {
+        tokio::select! {
+            biased;
+            recv = main_sock.recv_from(&mut rx_buf) => {
+                let (len, peer) = match recv {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::warn!("DHCP recv error: {}", e);
+                        continue;
+                    }
+                };
+                if let Some((rlen, target)) = process_dhcp_wire(&state, &rx_buf[..len], peer, proxy_only, false, &mut tx_buf) {
+                    if let Err(e) = main_sock.send_to(&tx_buf[..rlen], target).await {
+                        tracing::debug!("DHCP send_to {} failed: {}", target, e);
+                    }
+                }
+            }
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some(h) = proxy_handle {
+        h.abort();
+    }
+    // Flush any pending leases cleanly on service stop
+    state.leases.flush_to_disk_async().await;
+    Ok(())
+}
+
+// ============================================================================
+// Built-In Real-UDP DHCP Offer/ACK Benchmark Runner (`netbork --bench-dhcp`)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct DhcpBenchReport {
+    pub clients: usize,
+    pub offers_ok: usize,
+    pub acks_ok: usize,
+    pub in_process_ops_per_sec: f64,
+    pub udp_offers_per_sec: f64,
+    pub udp_dora_per_sec: f64,
+    pub p50_us: f64,
+    pub p95_us: f64,
+    pub p99_us: f64,
+    pub min_us: f64,
+}
+
+pub async fn run_dhcp_benchmark(clients: usize) -> Result<DhcpBenchReport> {
+    let tmp = std::env::temp_dir().join(format!("netbork-bench-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp)?;
+    let mut cfg = AppConfig::default_with_ip(Ipv4Addr::new(127, 0, 0, 1));
+    cfg.general.data_dir = tmp.to_string_lossy().into_owned();
+    cfg.dhcp.bind_ip = "127.0.0.1".to_string();
+    cfg.dhcp.server_ip = "10.0.0.1".to_string();
+    cfg.dhcp.subnet_mask = "255.255.0.0".to_string();
+    cfg.dhcp.pool_start = "10.0.1.1".to_string();
+    cfg.dhcp.pool_end = "10.0.250.254".to_string();
+    cfg.dhcp.router = "10.0.0.1".to_string();
+    cfg.dhcp.pxe_enabled = false;
+
+    let state = AppState::new(tmp.join("netbork.toml"), cfg);
+
+    // 1. Pure engine hot-path throughput (in-process zero-alloc wire-to-wire)
+    let mut disc_packets: Vec<Vec<u8>> = Vec::with_capacity(clients);
+    for i in 0..clients {
+        let mut p = vec![0u8; 260];
+        p[0] = 1;
+        p[1] = 1;
+        p[2] = 6;
+        p[4..8].copy_from_slice(&(i as u32).to_be_bytes());
+        p[28] = 0x02;
+        p[29] = ((i >> 16) & 0xFF) as u8;
+        p[30] = ((i >> 8) & 0xFF) as u8;
+        p[31] = (i & 0xFF) as u8;
+        p[32] = 0xAA;
+        p[33] = 0x55;
+        p[236..240].copy_from_slice(&DHCP_MAGIC_COOKIE);
+        p[240] = 53;
+        p[241] = 1;
+        p[242] = DHCP_DISCOVER;
+        p[243] = 255;
+        disc_packets.push(p);
+    }
+
+    let mut out = [0u8; 576];
+    let peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 68));
+    let t_cpu = Instant::now();
+    let mut cpu_ok = 0usize;
+    for pkt in &disc_packets {
+        if process_dhcp_wire(&state, pkt, peer, false, false, &mut out).is_some() {
+            cpu_ok += 1;
+        }
+    }
+    let cpu_secs = t_cpu.elapsed().as_secs_f64().max(1e-9);
+    let in_process_ops_per_sec = cpu_ok as f64 / cpu_secs;
+
+    // 2. Real Live UDP Socket end-to-end DISCOVER -> OFFER -> REQUEST -> ACK benchmark
+    let dhcp_port = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let st_srv = state.clone();
+    let srv_handle = tokio::spawn(async move {
+        let _ = run_dhcp_on_ports(st_srv, false, dhcp_port, 0, sd_rx).await;
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let client_sock = bind_udp_socket("127.0.0.1:0".parse()?, false)?;
+    let server_addr: SocketAddr = format!("127.0.0.1:{}", dhcp_port).parse()?;
+
+    let mut rx = [0u8; 1500];
+    let mut offer_latencies_us: Vec<f64> = Vec::with_capacity(clients);
+    let mut offered_ips: Vec<[u8; 4]> = Vec::with_capacity(clients);
+    let mut offers_ok = 0usize;
+
+    let t_offer_all = Instant::now();
+    for pkt in &disc_packets {
+        let t0 = Instant::now();
+        client_sock.send_to(pkt, server_addr).await?;
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), client_sock.recv_from(&mut rx)).await??;
+        let dt_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        if n >= 244 && rx[0] == 2 && rx[242] == DHCP_OFFER {
+            offers_ok += 1;
+            offer_latencies_us.push(dt_us);
+            offered_ips.push([rx[16], rx[17], rx[18], rx[19]]);
+        }
+    }
+    let offer_wall = t_offer_all.elapsed().as_secs_f64().max(1e-9);
+
+    let mut acks_ok = 0usize;
+    let t_req_all = Instant::now();
+    for (i, ip) in offered_ips.iter().enumerate() {
+        let mut req_pkt = disc_packets[i].clone();
+        req_pkt[242] = DHCP_REQUEST;
+        req_pkt.truncate(243);
+        req_pkt.extend_from_slice(&[50, 4, ip[0], ip[1], ip[2], ip[3]]);
+        req_pkt.extend_from_slice(&[54, 4, 10, 0, 0, 1]);
+        req_pkt.push(255);
+        client_sock.send_to(&req_pkt, server_addr).await?;
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), client_sock.recv_from(&mut rx)).await??;
+        if n >= 244 && rx[0] == 2 && rx[242] == DHCP_ACK {
+            acks_ok += 1;
+        }
+    }
+    let dora_wall = offer_wall + t_req_all.elapsed().as_secs_f64();
+
+    offer_latencies_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let pct = |p: f64| -> f64 {
+        if offer_latencies_us.is_empty() {
+            return 0.0;
+        }
+        let idx = ((offer_latencies_us.len() as f64 - 1.0) * p).round() as usize;
+        offer_latencies_us[idx.min(offer_latencies_us.len() - 1)]
+    };
+
+    let _ = sd_tx.send(true);
+    let _ = srv_handle.await;
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    Ok(DhcpBenchReport {
+        clients,
+        offers_ok,
+        acks_ok,
+        in_process_ops_per_sec,
+        udp_offers_per_sec: offers_ok as f64 / offer_wall,
+        udp_dora_per_sec: acks_ok as f64 / dora_wall,
+        p50_us: pct(0.50),
+        p95_us: pct(0.95),
+        p99_us: pct(0.99),
+        min_us: offer_latencies_us.first().copied().unwrap_or(0.0),
+    })
+}

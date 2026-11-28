@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose a new protocol feature, NetBoot OS template, or dashboard enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow or networking scenario would this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe the ideal behavior, protocol spec/RFC, or UI design.
+    validations:
+      required: true

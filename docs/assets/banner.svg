@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="1200" height="340" role="img" aria-label="NetBork Ultrafast Portable Networking Suite">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#050914"/>
+      <stop offset="55%" stop-color="#0b152a"/>
+      <stop offset="100%" stop-color="#071022"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="50%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+    <radialGradient id="glow1" cx="22%" cy="50%" r="45%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow2" cx="85%" cy="35%" r="40%">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse">
+      <path d="M 36 0 L 0 0 0 36" fill="none" stroke="#1e293b" stroke-width="0.7" opacity="0.45"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="340" rx="20" fill="url(#bg)"/>
+  <rect width="1200" height="340" rx="20" fill="url(#grid)"/>
+  <rect width="1200" height="340" rx="20" fill="url(#glow1)"/>
+  <rect width="1200" height="340" rx="20" fill="url(#glow2)"/>
+  <rect x="1" y="1" width="1198" height="338" rx="19" fill="none" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Network topology ornament right side -->
+  <g stroke="#22d3ee" stroke-opacity="0.28" stroke-width="1.5" fill="none">
+    <path d="M 850 170 L 960 90 L 1110 115"/>
+    <path d="M 850 170 L 975 170 L 1120 170"/>
+    <path d="M 850 170 L 960 250 L 1110 225"/>
+    <path d="M 960 90 L 975 170 L 960 250"/>
+  </g>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">
+    <rect x="935" y="72" width="94" height="30" rx="8" fill="#0f172a" stroke="#22d3ee" stroke-opacity="0.6"/>
+    <text x="982" y="91" fill="#67e8f9" text-anchor="middle">HTTP / DAV</text>
+    <rect x="1050" y="99" width="102" height="30" rx="8" fill="#0f172a" stroke="#34d399" stroke-opacity="0.6"/>
+    <text x="1101" y="118" fill="#6ee7b7" text-anchor="middle">FTP / TFTP</text>
+    <rect x="942" y="155" width="90" height="30" rx="8" fill="#0f172a" stroke="#a855f7" stroke-opacity="0.7"/>
+    <text x="987" y="174" fill="#d8b4fe" text-anchor="middle">DNS + TTL</text>
+    <rect x="1052" y="155" width="104" height="30" rx="8" fill="#0f172a" stroke="#f59e0b" stroke-opacity="0.7"/>
+    <text x="1104" y="174" fill="#fcd34d" text-anchor="middle">DHCP / PXE</text>
+    <rect x="928" y="234" width="114" height="30" rx="8" fill="#0f172a" stroke="#3b82f6" stroke-opacity="0.7"/>
+    <text x="985" y="253" fill="#93c5fd" text-anchor="middle">Win / Linux</text>
+    <rect x="1056" y="210" width="98" height="30" rx="8" fill="#0f172a" stroke="#ec4899" stroke-opacity="0.6"/>
+    <text x="1105" y="229" fill="#f9a8d4" text-anchor="middle">iPXE / WIM</text>
+  </g>
+  <circle cx="850" cy="170" r="24" fill="#0c1322" stroke="url(#accent)" stroke-width="3"/>
+  <path d="M 852 156 L 841 172 H 850 L 848 184 L 859 168 H 850 Z" fill="#22d3ee"/>
+
+  <!-- Left Logo Icon -->
+  <rect x="56" y="58" width="70" height="70" rx="18" fill="url(#accent)"/>
+  <path d="M 95 73 L 76 97 H 90 L 86 114 L 106 89 H 92 Z" fill="#ffffff"/>
+
+  <!-- Title & Tagline -->
+  <text x="148" y="102" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="54" font-weight="800" fill="#ffffff" letter-spacing="-1.5">NetBork</text>
+  <rect x="372" y="68" width="84" height="26" rx="13" fill="#22d3ee" fill-opacity="0.16" stroke="#22d3ee" stroke-opacity="0.5"/>
+  <text x="414" y="85" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#67e8f9" text-anchor="middle">RUST 1.x</text>
+
+  <text x="148" y="138" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="19" fill="#94a3b8">
+    Ultrafast Standalone Portable Networking Suite — Single Binary, Embedded Web UI
+  </text>
+
+  <!-- Feature Pills -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="600">
+    <rect x="56" y="176" width="210" height="36" rx="10" fill="#0f172a" stroke="#1e293b"/>
+    <circle cx="76" cy="194" r="5" fill="#34d399"/>
+    <text x="90" y="198" fill="#e2e8f0">5.2M DHCP Offers/sec</text>
+
+    <rect x="280" y="176" width="218" height="36" rx="10" fill="#0f172a" stroke="#1e293b"/>
+    <circle cx="300" cy="194" r="5" fill="#22d3ee"/>
+    <text x="314" y="198" fill="#e2e8f0">78.9 µs UDP OFFER RTT</text>
+
+    <rect x="512" y="176" width="240" height="36" rx="10" fill="#0f172a" stroke="#1e293b"/>
+    <circle cx="532" cy="194" r="5" fill="#a855f7"/>
+    <text x="546" y="198" fill="#e2e8f0">Linux &amp; Windows NetBoot</text>
+
+    <rect x="56" y="226" width="228" height="36" rx="10" fill="#0f172a" stroke="#1e293b"/>
+    <circle cx="76" cy="244" r="5" fill="#f59e0b"/>
+    <text x="90" y="248" fill="#e2e8f0">HTTP/DAV · FTP · TFTP</text>
+
+    <rect x="298" y="226" width="218" height="36" rx="10" fill="#0f172a" stroke="#1e293b"/>
+    <circle cx="318" cy="244" r="5" fill="#3b82f6"/>
+    <text x="332" y="248" fill="#e2e8f0">UDP/TCP DNS + Sinkhole</text>
+
+    <rect x="530" y="226" width="222" height="36" rx="10" fill="#0f172a" stroke="#1e293b"/>
+    <circle cx="550" cy="244" r="5" fill="#ec4899"/>
+    <text x="564" y="248" fill="#e2e8f0">~8.6 MB Zero-Dep Binary</text>
+  </g>
+
+  <!-- Bottom strip -->
+  <text x="56" y="302" font-family="ui-monospace, monospace" font-size="13" fill="#64748b">
+    Windows · Linux (x86_64 &amp; ARM64) · macOS   |   Embedded React NOC Dashboard on :6363   |   Pure-Rust ISO9660/UDF + TLS
+  </text>
+</svg>

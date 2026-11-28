@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 620" width="1120" height="620" role="img" aria-label="NetBork Single-Binary System Architecture">
+  <defs>
+    <linearGradient id="hdr" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#06b6d4"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+  </defs>
+
+  <rect width="1120" height="620" rx="18" fill="#070c18" stroke="#1e293b" stroke-width="2"/>
+  <text x="36" y="42" font-family="system-ui, sans-serif" font-size="20" font-weight="800" fill="#f8fafc">NetBork Single-Binary Architecture</text>
+  <text x="36" y="64" font-family="ui-monospace, monospace" font-size="12" fill="#64748b">One native Rust Tokio executable embedding 7 concurrent protocol engines, ISO9660/UDF extractor, TLS stack, and React Web UI</text>
+
+  <!-- Outer Executable Container -->
+  <rect x="28" y="84" width="1064" height="510" rx="16" fill="#0a1222" stroke="#334155" stroke-dasharray="6 4" stroke-width="1.5"/>
+  <rect x="44" y="72" width="290" height="24" rx="6" fill="#0f172a" stroke="#38bdf8" stroke-opacity="0.5"/>
+  <text x="189" y="88" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#7dd3fc" text-anchor="middle">netbork.exe / netbork (~8.6 MB LTO)</text>
+
+  <!-- Layer 1: Protocol Engines -->
+  <text x="52" y="122" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#94a3b8">LAYER 1 · INDEPENDENT ASYNC PROTOCOL ENGINES (HOT-START / STOP / RESTART)</text>
+
+  <!-- 6 Protocol Boxes -->
+  <g font-family="system-ui, sans-serif">
+    <!-- HTTP/WebDAV -->
+    <rect x="52" y="136" width="160" height="118" rx="12" fill="#0f192e" stroke="#22d3ee" stroke-opacity="0.6"/>
+    <text x="66" y="160" font-size="13" font-weight="700" fill="#67e8f9">HTTP/S + WebDAV</text>
+    <text x="66" y="178" font-family="ui-monospace, monospace" font-size="10.5" fill="#94a3b8">TCP :8000 / :8443</text>
+    <text x="66" y="198" font-size="11" fill="#cbd5e1">• RFC 4918 DAV 1,2</text>
+    <text x="66" y="214" font-size="11" fill="#cbd5e1">• 206 Byte-Range</text>
+    <text x="66" y="230" font-size="11" fill="#cbd5e1">• Pure-Rust rustls</text>
+    <text x="66" y="246" font-size="11" fill="#cbd5e1">• /netboot/* routes</text>
+
+    <!-- FTP -->
+    <rect x="224" y="136" width="154" height="118" rx="12" fill="#0f192e" stroke="#34d399" stroke-opacity="0.6"/>
+    <text x="238" y="160" font-size="13" font-weight="700" fill="#6ee7b7">FTP Server</text>
+    <text x="238" y="178" font-family="ui-monospace, monospace" font-size="10.5" fill="#94a3b8">TCP :2121 + PASV</text>
+    <text x="238" y="198" font-size="11" fill="#cbd5e1">• RFC 959 + 3659</text>
+    <text x="238" y="214" font-size="11" fill="#cbd5e1">• MLSD / MLST</text>
+    <text x="238" y="230" font-size="11" fill="#cbd5e1">• REST Resume</text>
+    <text x="238" y="246" font-size="11" fill="#cbd5e1">• Chroot Jail</text>
+
+    <!-- TFTP -->
+    <rect x="390" y="136" width="158" height="118" rx="12" fill="#0f192e" stroke="#f59e0b" stroke-opacity="0.6"/>
+    <text x="404" y="160" font-size="13" font-weight="700" fill="#fcd34d">Windowed TFTP</text>
+    <text x="404" y="178" font-family="ui-monospace, monospace" font-size="10.5" fill="#94a3b8">UDP :6969 / :69</text>
+    <text x="404" y="198" font-size="11" fill="#cbd5e1">• RFC 7440 Window</text>
+    <text x="404" y="214" font-size="11" fill="#cbd5e1">• blksize 65464</text>
+    <text x="404" y="230" font-size="11" fill="#cbd5e1">• Block Rollover</text>
+    <text x="404" y="246" font-size="11" fill="#cbd5e1">• Bootloader Fallback</text>
+
+    <!-- DNS -->
+    <rect x="560" y="136" width="160" height="118" rx="12" fill="#0f192e" stroke="#a855f7" stroke-opacity="0.6"/>
+    <text x="574" y="160" font-size="13" font-weight="700" fill="#d8b4fe">DNS Server</text>
+    <text x="574" y="178" font-family="ui-monospace, monospace" font-size="10.5" fill="#94a3b8">UDP + TCP :5353/:53</text>
+    <text x="574" y="198" font-size="11" fill="#cbd5e1">• A/AAAA/CNAME/MX</text>
+    <text x="574" y="214" font-size="11" fill="#cbd5e1">• DHCP Auto A + PTR</text>
+    <text x="574" y="230" font-size="11" fill="#cbd5e1">• DashMap TTL Cache</text>
+    <text x="574" y="246" font-size="11" fill="#cbd5e1">• Domain Sinkhole</text>
+
+    <!-- DHCP + ProxyDHCP -->
+    <rect x="732" y="136" width="168" height="118" rx="12" fill="#0f192e" stroke="#3b82f6" stroke-opacity="0.7"/>
+    <text x="746" y="160" font-size="13" font-weight="700" fill="#93c5fd">DHCP &amp; ProxyDHCP</text>
+    <text x="746" y="178" font-family="ui-monospace, monospace" font-size="10.5" fill="#94a3b8">UDP :67 + :4011</text>
+    <text x="746" y="198" font-size="11" fill="#cbd5e1">• Zero-Alloc Stack I/O</text>
+    <text x="746" y="214" font-size="11" fill="#cbd5e1">• O(1) Lease Table</text>
+    <text x="746" y="230" font-size="11" fill="#cbd5e1">• Arch 93 + iPXE 77</text>
+    <text x="746" y="246" font-size="11" fill="#cbd5e1">• UEFI HTTP Boot</text>
+
+    <!-- NetBoot -->
+    <rect x="912" y="136" width="156" height="118" rx="12" fill="#0f192e" stroke="#ec4899" stroke-opacity="0.7"/>
+    <text x="926" y="160" font-size="13" font-weight="700" fill="#f9a8d4">NetBoot Studio</text>
+    <text x="926" y="178" font-family="ui-monospace, monospace" font-size="10.5" fill="#94a3b8">Linux + Windows</text>
+    <text x="926" y="198" font-size="11" fill="#cbd5e1">• Dynamic iPXE Menu</text>
+    <text x="926" y="214" font-size="11" fill="#cbd5e1">• wimboot + WinPE</text>
+    <text x="926" y="230" font-size="11" fill="#cbd5e1">• Pure-Rust ISO/UDF</text>
+    <text x="926" y="246" font-size="11" fill="#cbd5e1">• MAC Auto-Boot</text>
+  </g>
+
+  <!-- Vertical Connectors to Core State -->
+  <g stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arrow)">
+    <line x1="132" y1="254" x2="132" y2="294"/>
+    <line x1="301" y1="254" x2="301" y2="294"/>
+    <line x1="469" y1="254" x2="469" y2="294"/>
+    <line x1="640" y1="254" x2="640" y2="294"/>
+    <line x1="816" y1="254" x2="816" y2="294"/>
+    <line x1="990" y1="254" x2="990" y2="294"/>
+  </g>
+
+  <!-- Layer 2: Shared Core & State -->
+  <rect x="52" y="298" width="1016" height="118" rx="14" fill="#101b33" stroke="#38bdf8" stroke-opacity="0.45"/>
+  <text x="72" y="324" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#7dd3fc">LAYER 2 · SHARED LOCK-FREE APPSTATE &amp; SERVICE SUPERVISOR (TOKIO MULTI-THREADED RUNTIME)</text>
+
+  <g font-family="ui-monospace, monospace" font-size="11">
+    <rect x="72" y="340" width="184" height="58" rx="9" fill="#070c18" stroke="#1e293b"/>
+    <text x="86" y="362" fill="#38bdf8" font-weight="700">ServiceSupervisor</text>
+    <text x="86" y="382" fill="#94a3b8">watch::channel shutdown</text>
+
+    <rect x="270" y="340" width="188" height="58" rx="9" fill="#070c18" stroke="#1e293b"/>
+    <text x="284" y="362" fill="#34d399" font-weight="700">FastDhcpSnapshot</text>
+    <text x="284" y="382" fill="#94a3b8">O(1) LeaseStore + Debounce</text>
+
+    <rect x="472" y="340" width="180" height="58" rx="9" fill="#070c18" stroke="#1e293b"/>
+    <text x="486" y="362" fill="#d8b4fe" font-weight="700">DnsCache (DashMap)</text>
+    <text x="486" y="382" fill="#94a3b8">Lock-free TTL + txid patch</text>
+
+    <rect x="666" y="340" width="188" height="58" rx="9" fill="#070c18" stroke="#1e293b"/>
+    <text x="680" y="362" fill="#fcd34d" font-weight="700">Atomic LiveCounters</text>
+    <text x="680" y="382" fill="#94a3b8">1Hz TX/RX bps + WS Bus</text>
+
+    <rect x="868" y="340" width="180" height="58" rx="9" fill="#070c18" stroke="#1e293b"/>
+    <text x="882" y="362" fill="#f9a8d4" font-weight="700">Portable Storage</text>
+    <text x="882" y="382" fill="#94a3b8">netbork.toml + data/</text>
+  </g>
+
+  <!-- Connector to Layer 3 -->
+  <line x1="360" y1="416" x2="360" y2="454" stroke="#34d399" stroke-width="2" marker-end="url(#arrow-green)"/>
+  <line x1="760" y1="416" x2="760" y2="454" stroke="#34d399" stroke-width="2" marker-end="url(#arrow-green)"/>
+
+  <!-- Layer 3: Admin API + Embedded Frontend -->
+  <rect x="52" y="458" width="494" height="112" rx="14" fill="#0d1b2a" stroke="#34d399" stroke-opacity="0.55"/>
+  <text x="72" y="484" font-family="system-ui, sans-serif" font-size="14" font-weight="700" fill="#6ee7b7">REST API + WebSocket Telemetry Hub (:6363)</text>
+  <text x="72" y="506" font-family="ui-monospace, monospace" font-size="11" fill="#94a3b8">/api/overview · /api/services/{name}/{action} · /api/files/*</text>
+  <text x="72" y="524" font-family="ui-monospace, monospace" font-size="11" fill="#94a3b8">/api/dns/* · /api/dhcp/leases (paginated) · /api/netboot/iso/*</text>
+  <text x="72" y="542" font-family="ui-monospace, monospace" font-size="11" fill="#34d399">WS /api/ws → 1Hz bandwidth, DNS stream, events, status sync</text>
+
+  <rect x="568" y="458" width="500" height="112" rx="14" fill="#131933" stroke="#818cf8" stroke-opacity="0.6"/>
+  <text x="588" y="484" font-family="system-ui, sans-serif" font-size="14" font-weight="700" fill="#a5b4fc">Embedded React 19 + TypeScript SPA (rust-embed)</text>
+  <text x="588" y="506" font-family="ui-monospace, monospace" font-size="11" fill="#cbd5e1">• Auto-opens browser at http://127.0.0.1:6363 on launch</text>
+  <text x="588" y="524" font-family="ui-monospace, monospace" font-size="11" fill="#cbd5e1">• 60 FPS VirtualTable scrollbars for 10,000+ DHCP clients</text>
+  <text x="588" y="542" font-family="ui-monospace, monospace" font-size="11" fill="#cbd5e1">• Drag-and-drop File Explorer + ISO Auto-Importer Studio</text>
+</svg>

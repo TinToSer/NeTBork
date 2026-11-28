@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 650" width="1120" height="650" role="img" aria-label="Universal Linux and Windows NetBoot Flow">
+  <defs>
+    <marker id="arr-c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+    <marker id="arr-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
+    </marker>
+    <marker id="arr-p" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc"/>
+    </marker>
+  </defs>
+
+  <rect width="1120" height="650" rx="18" fill="#070c18" stroke="#1e293b" stroke-width="2"/>
+  <text x="36" y="42" font-family="system-ui, sans-serif" font-size="20" font-weight="800" fill="#f8fafc">Universal Linux &amp; Windows NetBoot Pipeline (BIOS · UEFI x64 · ARM64 · HTTP Boot)</text>
+  <text x="36" y="64" font-family="ui-monospace, monospace" font-size="12" fill="#64748b">Automatic architecture detection, iPXE loop breaking, multi-gigabit HTTP payload streaming, and in-memory Windows PE injection</text>
+
+  <!-- Step 1: Bare-Metal / VM Client -->
+  <rect x="36" y="96" width="210" height="148" rx="14" fill="#0f172a" stroke="#38bdf8" stroke-width="1.8"/>
+  <text x="54" y="124" font-family="system-ui, sans-serif" font-size="14" font-weight="700" fill="#7dd3fc">1. Client Power-On</text>
+  <g font-family="ui-monospace, monospace" font-size="11" fill="#cbd5e1">
+    <text x="54" y="148">DHCPDISCOVER broadcast</text>
+    <text x="54" y="168" fill="#fbbf24">Opt 93: Arch Type</text>
+    <text x="64" y="185" fill="#94a3b8">0x0000 = BIOS x86</text>
+    <text x="64" y="201" fill="#94a3b8">0x0007 = UEFI x86_64</text>
+    <text x="64" y="217" fill="#94a3b8">0x000B = UEFI ARM64</text>
+    <text x="54" y="234" fill="#34d399">Opt 60: PXE / HTTPClient</text>
+  </g>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="246" y1="168" x2="306" y2="168" stroke="#38bdf8" stroke-width="2.2" marker-end="url(#arr-c)"/>
+
+  <!-- Step 2: DHCP / ProxyDHCP Decision -->
+  <rect x="312" y="96" width="268" height="148" rx="14" fill="#0f172a" stroke="#a855f7" stroke-width="1.8"/>
+  <text x="330" y="124" font-family="system-ui, sans-serif" font-size="14" font-weight="700" fill="#d8b4fe">2. NetBork DHCP / ProxyDHCP</text>
+  <g font-family="ui-monospace, monospace" font-size="11" fill="#cbd5e1">
+    <text x="330" y="148">Inspects Opt 77, Opt 60, Opt 93:</text>
+    <text x="330" y="170" fill="#fbbf24">• Standard PXE ROM → TFTP</text>
+    <text x="342" y="186" fill="#94a3b8">undionly.kpxe / ipxe.efi</text>
+    <text x="330" y="206" fill="#34d399">• UEFI HTTPClient → Direct HTTP</text>
+    <text x="330" y="226" fill="#38bdf8">• iPXE (Opt 77) → Loop Breaker!</text>
+    <text x="342" y="239" fill="#7dd3fc">/netboot/boot.ipxe?mac=...</text>
+  </g>
+
+  <!-- Arrow 2 -> 3A (TFTP) & 3B (UEFI HTTP) -->
+  <path d="M 580 140 L 644 140" stroke="#fbbf24" stroke-width="2.2" marker-end="url(#arr-a)"/>
+  <path d="M 580 202 L 644 202" stroke="#34d399" stroke-width="2.2" marker-end="url(#arr-g)"/>
+
+  <!-- Step 3A: Windowed TFTP -->
+  <rect x="650" y="96" width="206" height="72" rx="12" fill="#171422" stroke="#fbbf24" stroke-opacity="0.8"/>
+  <text x="664" y="120" font-family="system-ui, sans-serif" font-size="13" font-weight="700" fill="#fcd34d">3A. Windowed TFTP (:69)</text>
+  <text x="664" y="140" font-family="ui-monospace, monospace" font-size="10.5" fill="#cbd5e1">RFC 7440 window=16</text>
+  <text x="664" y="156" font-family="ui-monospace, monospace" font-size="10.5" fill="#94a3b8">Chainloads iPXE in &lt;0.3s</text>
+
+  <!-- Step 3B: Direct UEFI HTTP Boot -->
+  <rect x="650" y="178" width="206" height="66" rx="12" fill="#0c1f1d" stroke="#34d399" stroke-opacity="0.8"/>
+  <text x="664" y="201" font-family="system-ui, sans-serif" font-size="13" font-weight="700" fill="#6ee7b7">3B. UEFI HTTP Boot</text>
+  <text x="664" y="220" font-family="ui-monospace, monospace" font-size="10.5" fill="#cbd5e1">Skips TFTP completely!</text>
+  <text x="664" y="234" font-family="ui-monospace, monospace" font-size="10.5" fill="#94a3b8">GET /bootloaders/ipxe.efi</text>
+
+  <!-- Arrows 3 -> 4 -->
+  <path d="M 856 132 L 908 168" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-c)"/>
+  <path d="M 856 210 L 908 178" stroke="#34d399" stroke-width="2" marker-end="url(#arr-g)"/>
+
+  <!-- Step 4: Dynamic iPXE Menu / MAC Pin -->
+  <rect x="914" y="106" width="174" height="128" rx="14" fill="#0f172a" stroke="#38bdf8" stroke-width="1.8"/>
+  <text x="930" y="132" font-family="system-ui, sans-serif" font-size="13.5" font-weight="700" fill="#7dd3fc">4. Dynamic iPXE</text>
+  <g font-family="ui-monospace, monospace" font-size="10.5" fill="#cbd5e1">
+    <text x="930" y="154">/netboot/boot.ipxe</text>
+    <text x="930" y="174" fill="#34d399">MAC pinned?</text>
+    <text x="938" y="190" fill="#94a3b8">→ Auto-boot OS!</text>
+    <text x="930" y="210" fill="#fbbf24">Else:</text>
+    <text x="938" y="225" fill="#94a3b8">Interactive Menu</text>
+  </g>
+
+  <!-- Split Down to Linux & Windows Branches -->
+  <path d="M 1001 234 L 1001 274 L 290 274 L 290 302" fill="none" stroke="#fbbf24" stroke-width="2.2" marker-end="url(#arr-a)"/>
+  <path d="M 1001 274 L 830 274 L 830 302" fill="none" stroke="#38bdf8" stroke-width="2.2" marker-end="url(#arr-c)"/>
+
+  <!-- LEFT BRANCH: LINUX NETBOOT -->
+  <rect x="36" y="308" width="510" height="312" rx="16" fill="#12141e" stroke="#f59e0b" stroke-opacity="0.65" stroke-width="1.8"/>
+  <rect x="54" y="324" width="176" height="26" rx="13" fill="#f59e0b" fill-opacity="0.18"/>
+  <text x="142" y="341" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#fcd34d" text-anchor="middle">LINUX HTTP NETBOOT</text>
+  <text x="242" y="341" font-family="system-ui, sans-serif" font-size="12" fill="#94a3b8">Ubuntu · Debian · Fedora · Arch · Alpine</text>
+
+  <g font-family="ui-monospace, monospace" font-size="11.5">
+    <rect x="54" y="366" width="474" height="64" rx="10" fill="#070c18" stroke="#1e293b"/>
+    <text x="70" y="388" fill="#fcd34d" font-weight="700">Step A · Pure-Rust ISO9660/Joliet Auto-Importer</text>
+    <text x="70" y="408" fill="#cbd5e1">Inspects uploaded .iso → extracts vmlinuz &amp; initrd automatically</text>
+    <text x="70" y="422" fill="#64748b">Zero 7z/bsdtar needed · Auto-generates distro kernel cmdline</text>
+
+    <rect x="54" y="444" width="474" height="74" rx="10" fill="#070c18" stroke="#1e293b"/>
+    <text x="70" y="466" fill="#34d399" font-weight="700">Step B · Multi-Gigabit HTTP Kernel + Initrd Fetch</text>
+    <text x="70" y="486" fill="#93c5fd">kernel ${base}/netboot/images/ubuntu/casper/vmlinuz</text>
+    <text x="70" y="504" fill="#93c5fd">initrd ${base}/netboot/images/ubuntu/casper/initrd</text>
+
+    <rect x="54" y="532" width="474" height="72" rx="10" fill="#070c18" stroke="#1e293b"/>
+    <text x="70" y="554" fill="#38bdf8" font-weight="700">Step C · Live RootFS / Installer Streaming</text>
+    <text x="70" y="574" fill="#cbd5e1">• Ubuntu: boot=casper url=${base}/isos/ubuntu.iso</text>
+    <text x="70" y="592" fill="#cbd5e1">• Fedora/Arch: inst.repo=${base}/... · Debian: fetch=...</text>
+  </g>
+
+  <!-- RIGHT BRANCH: WINDOWS NETBOOT -->
+  <rect x="574" y="308" width="510" height="312" rx="16" fill="#0c1526" stroke="#38bdf8" stroke-opacity="0.7" stroke-width="1.8"/>
+  <rect x="592" y="324" width="206" height="26" rx="13" fill="#38bdf8" fill-opacity="0.18"/>
+  <text x="695" y="341" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#7dd3fc" text-anchor="middle">WINDOWS HTTP NETBOOT</text>
+  <text x="810" y="341" font-family="system-ui, sans-serif" font-size="12" fill="#94a3b8">Windows 10 · 11 · Server · WinPE</text>
+
+  <g font-family="ui-monospace, monospace" font-size="11.5">
+    <rect x="592" y="366" width="474" height="64" rx="10" fill="#070c18" stroke="#1e293b"/>
+    <text x="608" y="388" fill="#7dd3fc" font-weight="700">Step A · Pure-Rust UDF (ECMA-167) ISO Importer</text>
+    <text x="608" y="408" fill="#cbd5e1">Reads Windows 10/11 UDF ISOs natively → extracts BCD,</text>
+    <text x="608" y="422" fill="#94a3b8">boot.sdi, sources/boot.wim, and full install tree</text>
+
+    <rect x="592" y="444" width="474" height="74" rx="10" fill="#070c18" stroke="#1e293b"/>
+    <text x="608" y="466" fill="#c084fc" font-weight="700">Step B · iPXE wimboot + In-Memory RAM Injection</text>
+    <text x="608" y="486" fill="#e2e8f0">Injects winpeshl.ini + startnet.cmd + autounattend.xml</text>
+    <text x="608" y="504" fill="#34d399">directly into X:\Windows\System32\ (no WIM edits!)</text>
+
+    <rect x="592" y="532" width="474" height="72" rx="10" fill="#070c18" stroke="#1e293b"/>
+    <text x="608" y="554" fill="#34d399" font-weight="700">Step C · Automated WinPE Setup via HTTP / WebDAV</text>
+    <text x="608" y="574" fill="#cbd5e1">wpeinit → net use Z: http://&lt;ip&gt;:8000/netboot/images/win11</text>
+    <text x="608" y="592" fill="#cbd5e1">→ Z:\setup.exe /unattend:X:\Windows\System32\autounattend.xml</text>
+  </g>
+</svg>
