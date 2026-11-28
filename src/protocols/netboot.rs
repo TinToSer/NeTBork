@@ -102,7 +102,7 @@ pub async fn download_bootloader_asset(cfg: &AppConfig, filename: &str) -> Resul
     tokio::fs::create_dir_all(&dir).await?;
 
     let client = reqwest::Client::builder()
-        .user_agent("NetBork/1.0")
+        .user_agent(concat!("NetBork/", env!("CARGO_PKG_VERSION")))
         .timeout(std::time::Duration::from_secs(60))
         .build()?;
     let resp = client
