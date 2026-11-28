@@ -637,8 +637,14 @@ fn test_netboot_scripts_mac_pinning_and_pure_rust_iso9660_importer() {
     assert!(auto_script.contains("wimboot"));
     assert!(auto_script.contains("startnet.cmd"));
 
+    // Real iPXE firmware URL-encodes colons as %3A in query parameters
+    let encoded_script = generate_ipxe_menu(&cfg, "mac=aa%3Abb%3Acc%3Add%3Aee%3Aff&arch=7");
+    assert!(encoded_script.contains("Auto-booting pinned profile 'windows-winpe'"));
+
     let win_entry_script = generate_entry_script(&cfg, "windows-winpe").unwrap();
-    assert!(win_entry_script.contains("initrd ${base}/netboot/winpe/windows-winpe/startnet.cmd startnet.cmd"));
+    assert!(win_entry_script.contains(
+        "initrd --name startnet.cmd ${base}/netboot/winpe/windows-winpe/startnet.cmd startnet.cmd"
+    ));
     let winpeshl = generate_winpe_virtual_file(&cfg, "windows-winpe", "winpeshl.ini").unwrap();
     assert!(winpeshl.contains("startnet.cmd"));
 

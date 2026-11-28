@@ -551,12 +551,12 @@ curl -X PROPFIND -H "Depth: 1" http://&lt;NETBORK-IP&gt;:8000/</code></pre>
           <pre><code>#!ipxe
 set base http://192.168.1.10:8000
 kernel ${base}/bootloaders/wimboot
-initrd ${base}/netboot/winpe/win11/winpeshl.ini     winpeshl.ini
-initrd ${base}/netboot/winpe/win11/startnet.cmd     startnet.cmd
-initrd ${base}/netboot/winpe/win11/autounattend.xml autounattend.xml
-initrd ${base}/netboot/images/win11/boot/bcd        BCD
-initrd ${base}/netboot/images/win11/boot/boot.sdi   boot.sdi
-initrd ${base}/netboot/images/win11/sources/boot.wim boot.wim
+initrd --name winpeshl.ini     ${base}/netboot/winpe/win11/winpeshl.ini     winpeshl.ini
+initrd --name startnet.cmd     ${base}/netboot/winpe/win11/startnet.cmd     startnet.cmd
+initrd --name autounattend.xml ${base}/netboot/winpe/win11/autounattend.xml autounattend.xml
+initrd --name BCD              ${base}/netboot/images/win11/boot/bcd        BCD
+initrd --name boot.sdi         ${base}/netboot/images/win11/boot/boot.sdi   boot.sdi
+initrd --name boot.wim         ${base}/netboot/images/win11/sources/boot.wim boot.wim
 boot</code></pre>
         </div>
 

@@ -34,14 +34,14 @@ pub fn known_bootloaders() -> Vec<(&'static str, &'static str, &'static str, &'s
             "iPXE UEFI x86_64 (Full)",
             "UEFI x64",
             "Full-featured UEFI x86_64 iPXE bootloader with native NIC drivers + HTTP/HTTPS",
-            "https://boot.ipxe.org/ipxe.efi",
+            "https://boot.ipxe.org/x86_64-efi/ipxe.efi",
         ),
         (
             "snponly.efi",
             "iPXE UEFI x86_64 (SNP-only)",
             "UEFI x64",
             "Lightweight UEFI x86_64 iPXE using the motherboard's UEFI SNP network stack",
-            "https://boot.ipxe.org/snponly.efi",
+            "https://boot.ipxe.org/x86_64-efi/snponly.efi",
         ),
         (
             "ipxe-arm64.efi",
@@ -127,7 +127,13 @@ fn parse_query_params(query: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
-            map.insert(k.to_lowercase(), v.to_string());
+            let dk = percent_encoding::percent_decode_str(k)
+                .decode_utf8_lossy()
+                .to_lowercase();
+            let dv = percent_encoding::percent_decode_str(v)
+                .decode_utf8_lossy()
+                .into_owned();
+            map.insert(dk, dv);
         }
     }
     map
@@ -200,7 +206,7 @@ pub fn generate_ipxe_menu(cfg: &AppConfig, query: &str) -> String {
 
     out.push_str(":start\n");
     out.push_str(&format!(
-        "menu {} [IP: ${{net0/ip}} | MAC: ${{net0/mac}} | Arch: ${{buildarch}}/${{platform}}]\n",
+        "menu {} [IP: ${{net0/ip}} - MAC: ${{net0/mac}} - Arch: ${{buildarch}}/${{platform}}]\n",
         cfg.netboot.menu_title
     ));
 
@@ -318,7 +324,7 @@ pub fn generate_entry_script(cfg: &AppConfig, entry_id: &str) -> Option<String> 
                     "kernel ${{base}}/{} initrd={} {}\n",
                     k, initrd_name, args
                 ));
-                s.push_str(&format!("initrd ${{base}}/{}\n", i));
+                s.push_str(&format!("initrd --name {} ${{base}}/{}\n", initrd_name, i));
             } else {
                 s.push_str(&format!("kernel ${{base}}/{} {}\n", k, args));
             }
@@ -340,7 +346,7 @@ pub fn generate_entry_script(cfg: &AppConfig, entry_id: &str) -> Option<String> 
                     k, initrd_name, args
                 ));
                 if !i.is_empty() {
-                    s.push_str(&format!("initrd ${{base}}/{}\n", i));
+                    s.push_str(&format!("initrd --name {} ${{base}}/{}\n", initrd_name, i));
                 }
                 s.push_str("boot\n");
             } else {
@@ -363,12 +369,12 @@ pub fn generate_entry_script(cfg: &AppConfig, entry_id: &str) -> Option<String> 
 
             s.push_str(&format!("kernel ${{base}}/{}\n", wimboot));
             if !bcd.is_empty() {
-                s.push_str(&format!("initrd ${{base}}/{} BCD\n", bcd));
+                s.push_str(&format!("initrd --name BCD ${{base}}/{} BCD\n", bcd));
             }
             if !sdi.is_empty() {
-                s.push_str(&format!("initrd ${{base}}/{} boot.sdi\n", sdi));
+                s.push_str(&format!("initrd --name boot.sdi ${{base}}/{} boot.sdi\n", sdi));
             }
-            s.push_str(&format!("initrd ${{base}}/{} boot.wim\n", wim));
+            s.push_str(&format!("initrd --name boot.wim ${{base}}/{} boot.wim\n", wim));
             s.push_str("boot\n");
         }
         NetBootOsType::WindowsPeSetup => {
@@ -384,27 +390,27 @@ pub fn generate_entry_script(cfg: &AppConfig, entry_id: &str) -> Option<String> 
             s.push_str(&format!("kernel ${{base}}/{}\n", wimboot));
             if entry.inject_winpe_script {
                 s.push_str(&format!(
-                    "initrd ${{base}}/netboot/winpe/{}/winpeshl.ini winpeshl.ini\n",
+                    "initrd --name winpeshl.ini ${{base}}/netboot/winpe/{}/winpeshl.ini winpeshl.ini\n",
                     entry.id
                 ));
                 s.push_str(&format!(
-                    "initrd ${{base}}/netboot/winpe/{}/startnet.cmd startnet.cmd\n",
+                    "initrd --name startnet.cmd ${{base}}/netboot/winpe/{}/startnet.cmd startnet.cmd\n",
                     entry.id
                 ));
             }
             if !entry.autounattend_xml.trim().is_empty() {
                 s.push_str(&format!(
-                    "initrd ${{base}}/netboot/winpe/{}/autounattend.xml autounattend.xml\n",
+                    "initrd --name autounattend.xml ${{base}}/netboot/winpe/{}/autounattend.xml autounattend.xml\n",
                     entry.id
                 ));
             }
             if !bcd.is_empty() {
-                s.push_str(&format!("initrd ${{base}}/{} BCD\n", bcd));
+                s.push_str(&format!("initrd --name BCD ${{base}}/{} BCD\n", bcd));
             }
             if !sdi.is_empty() {
-                s.push_str(&format!("initrd ${{base}}/{} boot.sdi\n", sdi));
+                s.push_str(&format!("initrd --name boot.sdi ${{base}}/{} boot.sdi\n", sdi));
             }
-            s.push_str(&format!("initrd ${{base}}/{} boot.wim\n", wim));
+            s.push_str(&format!("initrd --name boot.wim ${{base}}/{} boot.wim\n", wim));
             s.push_str("boot\n");
         }
         NetBootOsType::SanBoot => {
