@@ -102,7 +102,10 @@ pub async fn run_http_server(
                                         Ok::<_, std::convert::Infallible>(handle_request(st, peer, req).await)
                                     }
                                 });
-                                let _ = AutoBuilder::new(TokioExecutor::new()).serve_connection(io, svc).await;
+                                if let Err(e) = AutoBuilder::new(TokioExecutor::new()).serve_connection(io, svc).await {
+                                    // Mid-body disconnects (client gone, kernel buffer exhaustion, ...) are otherwise invisible.
+                                    tracing::debug!("HTTP connection from {} ended with error: {}", peer, e);
+                                }
                             }
                             Err(e) => {
                                 tracing::debug!("TLS handshake failed from {}: {}", peer, e);
@@ -117,7 +120,10 @@ pub async fn run_http_server(
                                 Ok::<_, std::convert::Infallible>(handle_request(st, peer, req).await)
                             }
                         });
-                        let _ = AutoBuilder::new(TokioExecutor::new()).serve_connection(io, svc).await;
+                        if let Err(e) = AutoBuilder::new(TokioExecutor::new()).serve_connection(io, svc).await {
+                            // Mid-body disconnects (client gone, kernel buffer exhaustion, ...) are otherwise invisible.
+                            tracing::debug!("HTTP connection from {} ended with error: {}", peer, e);
+                        }
                     }
                 });
             }
@@ -476,7 +482,11 @@ where
                     g.add(n);
                 }
             }
-            std::task::Poll::Ready(None) | std::task::Poll::Ready(Some(Err(_))) => {
+            std::task::Poll::Ready(Some(Err(e))) => {
+                tracing::debug!("HTTP body read error: {}", e);
+                self.guard = None;
+            }
+            std::task::Poll::Ready(None) => {
                 self.guard = None;
             }
             std::task::Poll::Pending => {}
