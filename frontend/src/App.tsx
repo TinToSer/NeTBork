@@ -13,11 +13,15 @@ import {
 } from 'lucide-react';
 import { apiFetch, formatBps, formatUptime, wsUrl } from './api/client';
 import type {
+  ActiveTransfer,
   DnsQueryLogEntry,
+  JobSnapshot,
   MetricsSnapshot,
   OverviewResponse,
   TelemetryEvent,
 } from './types';
+import { GlobalActivityBar, TaskTray, useTasks } from './tasks';
+import { Spinner } from './components/Loaders';
 import DashboardPage from './pages/Dashboard';
 import FilesPage from './pages/Files';
 import DnsPage from './pages/Dns';
@@ -41,6 +45,8 @@ export default function App() {
   const [liveDnsLogs, setLiveDnsLogs] = useState<DnsQueryLogEntry[]>([]);
   const [history, setHistory] = useState<ThroughputPoint[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
+  const [transfers, setTransfers] = useState<ActiveTransfer[]>([]);
+  const { jobs, uploads, upsertJob, refreshJobs } = useTasks();
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const toastTimer = useRef<number | null>(null);
 
@@ -56,6 +62,7 @@ export default function App() {
       setOverview(data);
       setMetrics(data.metrics);
       setEvents(data.events);
+      setTransfers(data.transfers ?? []);
     } catch (e) {
       console.error('Failed to fetch overview:', e);
     }
@@ -74,7 +81,11 @@ export default function App() {
     const connect = () => {
       if (disposed) return;
       ws = new WebSocket(wsUrl());
-      ws.onopen = () => setWsConnected(true);
+      ws.onopen = () => {
+        setWsConnected(true);
+        // Re-sync background jobs that may have progressed or finished while disconnected.
+        refreshJobs();
+      };
       ws.onclose = () => {
         setWsConnected(false);
         if (!disposed) {
@@ -96,6 +107,10 @@ export default function App() {
             setEvents((prev) => [msg.data as TelemetryEvent, ...prev.slice(0, 199)]);
           } else if (msg.type === 'dns_query' && msg.data) {
             setLiveDnsLogs((prev) => [msg.data as DnsQueryLogEntry, ...prev.slice(0, 199)]);
+          } else if (msg.type === 'transfers' && Array.isArray(msg.data)) {
+            setTransfers(msg.data as ActiveTransfer[]);
+          } else if (msg.type === 'job' && msg.data) {
+            upsertJob(msg.data as JobSnapshot);
           } else if (msg.type === 'service_status_changed') {
             refreshOverview();
           }
@@ -111,18 +126,26 @@ export default function App() {
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       ws?.close();
     };
-  }, [refreshOverview]);
+  }, [refreshOverview, refreshJobs, upsertJob]);
 
   const runningCount =
     overview?.services.filter((s) => s.state === 'running').length ?? 0;
   const totalCount = overview?.services.length ?? 7;
 
-  const navItems: Array<{ id: TabId; label: string; icon: typeof Activity; badge?: string }> = [
+  const jobsRunning = jobs.some((j) => j.state === 'running');
+  const uploadsRunning = uploads.some((u) => u.state === 'running');
+  const navItems: Array<{
+    id: TabId;
+    label: string;
+    icon: typeof Activity;
+    badge?: string;
+    busy?: boolean;
+  }> = [
     { id: 'dashboard', label: 'Overview', icon: Activity, badge: `${runningCount}/${totalCount}` },
-    { id: 'files', label: 'File Servers', icon: FolderOpen },
+    { id: 'files', label: 'File Servers', icon: FolderOpen, busy: uploadsRunning },
     { id: 'dns', label: 'DNS Server', icon: Globe },
     { id: 'dhcp', label: 'DHCP & Proxy', icon: Network },
-    { id: 'netboot', label: 'NetBoot Studio', icon: HardDrive },
+    { id: 'netboot', label: 'NetBoot Studio', icon: HardDrive, busy: jobsRunning },
     { id: 'settings', label: 'Settings', icon: SettingsIcon },
   ];
 
@@ -139,7 +162,7 @@ export default function App() {
               {overview?.server_name || 'NetBork'}
             </div>
             <div className="text-[11px] font-mono text-cyan-400/90 mt-1">
-              v{overview?.version || '1.0.2'} · Rust Async
+              v{overview?.version || '1.1.0'} · Rust Async
             </div>
           </div>
         </div>
@@ -162,10 +185,14 @@ export default function App() {
                   <Icon className={`w-4 h-4 ${active ? 'text-cyan-400' : 'text-slate-500'}`} />
                   {item.label}
                 </span>
-                {item.badge && (
-                  <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
-                    {item.badge}
-                  </span>
+                {item.busy ? (
+                  <Spinner className="w-3.5 h-3.5 text-cyan-300" label={`${item.label} busy`} />
+                ) : (
+                  item.badge && (
+                    <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
+                      {item.badge}
+                    </span>
+                  )
                 )}
               </button>
             );
@@ -222,7 +249,8 @@ export default function App() {
       {/* Main content area */}
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top bar */}
-        <header className="h-14 border-b border-slate-800/80 bg-[#0a101d]/80 backdrop-blur px-6 flex items-center justify-between shrink-0">
+        <header className="relative h-14 border-b border-slate-800/80 bg-[#0a101d]/80 backdrop-blur px-6 flex items-center justify-between shrink-0">
+          <GlobalActivityBar />
           <div className="flex items-center gap-3">
             <h1 className="text-base font-semibold text-white capitalize">
               {navItems.find((n) => n.id === tab)?.label}
@@ -258,6 +286,7 @@ export default function App() {
             {tab === 'dashboard' && (
               <DashboardPage
                 overview={overview}
+                transfers={transfers}
                 metrics={metrics}
                 events={events}
                 history={history}
@@ -289,10 +318,14 @@ export default function App() {
         </main>
       </div>
 
+      {/* Background task center (ISO imports, downloads, uploads) */}
+      <TaskTray />
+
       {/* Floating toast notification */}
       {toast && (
         <div
-          className={`fixed bottom-5 right-5 z-50 px-4 py-3 rounded-xl border shadow-2xl text-sm font-medium flex items-center gap-2.5 backdrop-blur-md ${
+          role="status"
+          className={`nb-fade-up fixed top-16 right-5 z-50 px-4 py-3 rounded-xl border shadow-2xl text-sm font-medium flex items-center gap-2.5 backdrop-blur-md ${
             toast.kind === 'ok'
               ? 'bg-emerald-950/90 border-emerald-500/40 text-emerald-200'
               : 'bg-rose-950/90 border-rose-500/40 text-rose-200'

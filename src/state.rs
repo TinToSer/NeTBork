@@ -1,8 +1,11 @@
 use crate::config::AppConfig;
+use crate::file_cache::{FileCache, BOOT_CACHE_BUDGET_BYTES, BOOT_CACHE_MAX_FILE_BYTES};
+use crate::jobs::{JobRegistry, JobSnapshot};
 use crate::protocols::dhcp::{DhcpLeaseStore, FastDhcpSnapshot};
 use crate::protocols::dns::DnsCache;
 use crate::supervisor::ServiceSupervisor;
 use chrono::{DateTime, Utc};
+use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -42,6 +45,114 @@ pub struct ActiveTransfer {
     pub bytes_transferred: u64,
     pub total_bytes: Option<u64>,
     pub started_at: DateTime<Utc>,
+    /// Milliseconds since the transfer started (server clock, so the UI never suffers clock skew).
+    #[serde(default)]
+    pub elapsed_ms: u64,
+}
+
+struct TransferSlot {
+    info: ActiveTransfer,
+    started: std::time::Instant,
+    bytes: Arc<AtomicU64>,
+}
+
+/// Lock-free registry of in-flight transfers. Each protocol handler holds a [`TransferGuard`]
+/// and bumps an atomic byte counter, so hundreds of concurrent clients never contend on a lock
+/// and the dashboard always sees live progress.
+#[derive(Default)]
+pub struct TransferRegistry {
+    inner: DashMap<String, TransferSlot>,
+}
+
+impl TransferRegistry {
+    pub fn begin(
+        self: &Arc<Self>,
+        protocol: &str,
+        client: String,
+        direction: &str,
+        filename: String,
+        total_bytes: Option<u64>,
+    ) -> TransferGuard {
+        let id = uuid::Uuid::new_v4().to_string();
+        let bytes = Arc::new(AtomicU64::new(0));
+        self.inner.insert(
+            id.clone(),
+            TransferSlot {
+                info: ActiveTransfer {
+                    id: id.clone(),
+                    protocol: protocol.to_string(),
+                    client,
+                    direction: direction.to_string(),
+                    filename,
+                    bytes_transferred: 0,
+                    total_bytes,
+                    started_at: Utc::now(),
+                    elapsed_ms: 0,
+                },
+                started: std::time::Instant::now(),
+                bytes: bytes.clone(),
+            },
+        );
+        TransferGuard {
+            registry: self.clone(),
+            id,
+            bytes,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    /// Point-in-time copy of all transfers (oldest first).
+    pub fn snapshot(&self) -> Vec<ActiveTransfer> {
+        let mut out: Vec<ActiveTransfer> = self
+            .inner
+            .iter()
+            .map(|slot| {
+                let mut info = slot.info.clone();
+                info.bytes_transferred = slot.bytes.load(Ordering::Relaxed);
+                info.elapsed_ms = slot.started.elapsed().as_millis() as u64;
+                info
+            })
+            .collect();
+        out.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+        out
+    }
+}
+
+/// RAII handle for a live transfer: updates are a single relaxed atomic add, and dropping the
+/// guard (normal completion, error, or client disconnect) removes the transfer automatically.
+pub struct TransferGuard {
+    registry: Arc<TransferRegistry>,
+    id: String,
+    bytes: Arc<AtomicU64>,
+}
+
+impl TransferGuard {
+    #[inline]
+    pub fn add(&self, n: u64) {
+        self.bytes.fetch_add(n, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set(&self, n: u64) {
+        self.bytes.store(n, Ordering::Relaxed);
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Drop for TransferGuard {
+    fn drop(&mut self) {
+        self.registry.inner.remove(&self.id);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,7 +201,9 @@ pub struct AppState {
     pub last_rates: RwLock<(u64, u64)>, // (tx_bps, rx_bps)
     pub events: RwLock<VecDeque<TelemetryEvent>>,
     pub dns_logs: RwLock<VecDeque<DnsQueryLogEntry>>,
-    pub transfers: RwLock<Vec<ActiveTransfer>>,
+    pub transfers: Arc<TransferRegistry>,
+    pub jobs: Arc<JobRegistry>,
+    pub file_cache: Arc<FileCache>,
     pub event_tx: broadcast::Sender<WsBroadcastMsg>,
     pub leases: Arc<DhcpLeaseStore>,
     pub dhcp_snapshot: StdRwLock<Arc<FastDhcpSnapshot>>,
@@ -105,6 +218,10 @@ pub enum WsBroadcastMsg {
     DnsQuery(DnsQueryLogEntry),
     Metrics(MetricsSnapshot),
     ServiceStatusChanged,
+    /// Live list of in-flight transfers (sent every second while any are active, plus once when they drain).
+    Transfers(Vec<ActiveTransfer>),
+    /// Progress update for a long-running background job (ISO import, bootloader download...).
+    Job(JobSnapshot),
 }
 
 impl AppState {
@@ -116,7 +233,8 @@ impl AppState {
         }
         let dhcp_snapshot = Arc::new(FastDhcpSnapshot::from_config(&config));
         let dns_cache = Arc::new(DnsCache::new(config.dns.cache_max_entries));
-        let (event_tx, _) = broadcast::channel(512);
+        // Generous capacity so PXE boot storms (hundreds of clients) don't make dashboards lag.
+        let (event_tx, _) = broadcast::channel(4096);
 
         Arc::new(Self {
             config_path,
@@ -126,7 +244,9 @@ impl AppState {
             last_rates: RwLock::new((0, 0)),
             events: RwLock::new(VecDeque::with_capacity(500)),
             dns_logs: RwLock::new(VecDeque::with_capacity(500)),
-            transfers: RwLock::new(Vec::new()),
+            transfers: Arc::new(TransferRegistry::default()),
+            jobs: Arc::new(JobRegistry::default()),
+            file_cache: Arc::new(FileCache::new(BOOT_CACHE_BUDGET_BYTES, BOOT_CACHE_MAX_FILE_BYTES)),
             event_tx,
             leases,
             dhcp_snapshot: StdRwLock::new(dhcp_snapshot),
@@ -200,21 +320,18 @@ impl AppState {
         let _ = self.event_tx.send(WsBroadcastMsg::DnsQuery(entry));
     }
 
-    pub async fn register_transfer(&self, transfer: ActiveTransfer) {
-        let mut t = self.transfers.write().await;
-        t.push(transfer);
-    }
-
-    pub async fn update_transfer(&self, id: &str, bytes_transferred: u64) {
-        let mut t = self.transfers.write().await;
-        if let Some(entry) = t.iter_mut().find(|x| x.id == id) {
-            entry.bytes_transferred = bytes_transferred;
-        }
-    }
-
-    pub async fn finish_transfer(&self, id: &str) {
-        let mut t = self.transfers.write().await;
-        t.retain(|x| x.id != id);
+    /// Registers a live transfer; progress is reported through the returned guard and the
+    /// entry disappears automatically when the guard is dropped.
+    pub fn begin_transfer(
+        &self,
+        protocol: &str,
+        client: String,
+        direction: &str,
+        filename: String,
+        total_bytes: Option<u64>,
+    ) -> TransferGuard {
+        self.transfers
+            .begin(protocol, client, direction, filename, total_bytes)
     }
 
     pub async fn metrics_snapshot(&self) -> MetricsSnapshot {
@@ -254,6 +371,7 @@ impl AppState {
         tokio::spawn(async move {
             let mut prev_tx = 0u64;
             let mut prev_rx = 0u64;
+            let mut had_transfers = false;
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
             loop {
                 interval.tick().await;
@@ -266,6 +384,15 @@ impl AppState {
                 *state.last_rates.write().await = (tx_bps, rx_bps);
                 let snap = state.metrics_snapshot().await;
                 let _ = state.event_tx.send(WsBroadcastMsg::Metrics(snap));
+
+                // Push live transfer progress; send one final empty list when everything drains.
+                let has_transfers = !state.transfers.is_empty();
+                if has_transfers || had_transfers {
+                    let _ = state
+                        .event_tx
+                        .send(WsBroadcastMsg::Transfers(state.transfers.snapshot()));
+                }
+                had_transfers = has_transfers;
             }
         });
     }

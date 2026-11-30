@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Lock, Network, RefreshCw, Save, Shield } from 'lucide-react';
 import { apiFetch } from '../api/client';
+import { PageSkeleton } from '../components/Loaders';
 import type { AppConfig, OverviewResponse } from '../types';
 
 interface Props {
@@ -72,7 +73,7 @@ export default function SettingsPage({ overview, onRefresh, notify }: Props) {
     }
   };
 
-  if (!cfg) return <div className="text-slate-400 text-sm">Loading settings...</div>;
+  if (!cfg) return <PageSkeleton title="Loading settings..." />;
 
   const ipv4Ifaces = (overview?.interfaces ?? []).filter((i) => i.is_ipv4);
 

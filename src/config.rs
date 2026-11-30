@@ -218,6 +218,13 @@ pub struct NetBootEntry {
     pub custom_script: String,
     #[serde(default)]
     pub san_url: String,
+    // Windows Setup install source over SMB (stock WinPE cannot mount HTTP/WebDAV shares)
+    #[serde(default)]
+    pub smb_share: String,
+    #[serde(default)]
+    pub smb_user: String,
+    #[serde(default)]
+    pub smb_password: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -363,6 +370,9 @@ impl AppConfig {
                         inject_winpe_script: false,
                         custom_script: String::new(),
                         san_url: String::new(),
+                        smb_share: String::new(),
+                        smb_user: String::new(),
+                        smb_password: String::new(),
                     },
                     NetBootEntry {
                         id: "alpine-netboot".to_string(),
@@ -383,6 +393,9 @@ impl AppConfig {
                         inject_winpe_script: false,
                         custom_script: String::new(),
                         san_url: String::new(),
+                        smb_share: String::new(),
+                        smb_user: String::new(),
+                        smb_password: String::new(),
                     },
                     NetBootEntry {
                         id: "windows-winpe".to_string(),
@@ -403,6 +416,9 @@ impl AppConfig {
                         inject_winpe_script: true,
                         custom_script: String::new(),
                         san_url: String::new(),
+                        smb_share: String::new(),
+                        smb_user: String::new(),
+                        smb_password: String::new(),
                     },
                 ],
                 mac_bindings: vec![],

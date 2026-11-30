@@ -52,6 +52,41 @@ export interface ActiveTransfer {
   bytes_transferred: number;
   total_bytes: number | null;
   started_at: string;
+  /** Server-measured elapsed time (avoids browser/server clock skew). */
+  elapsed_ms?: number;
+}
+
+export type JobState = 'running' | 'done' | 'error' | 'cancelled';
+
+export interface JobSnapshot {
+  id: string;
+  kind: 'iso_import' | 'bootloader_download' | string;
+  title: string;
+  state: JobState;
+  done_bytes: number;
+  total_bytes: number;
+  done_items: number;
+  total_items: number;
+  current: string;
+  rate_bps: number;
+  elapsed_ms: number;
+  started_at: string;
+  finished_at: string | null;
+  error: string | null;
+  result: unknown;
+}
+
+/** Client-side upload tracked by the global task tray. */
+export interface UploadTask {
+  id: string;
+  label: string;
+  loaded: number;
+  total: number;
+  rate_bps: number;
+  started: number;
+  state: 'running' | 'done' | 'error' | 'cancelled';
+  error?: string;
+  cancel?: () => void;
 }
 
 export interface OverviewResponse {
@@ -175,6 +210,10 @@ export interface NetBootEntry {
   inject_winpe_script: boolean;
   custom_script: string;
   san_url: string;
+  /** UNC path of an SMB share holding the extracted Windows ISO (tried before WebDAV). */
+  smb_share: string;
+  smb_user: string;
+  smb_password: string;
 }
 
 export interface MacBootBinding {

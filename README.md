@@ -84,6 +84,36 @@ Run the built-in live UDP benchmark yourself on any machine:
 
 ---
 
+## Built for PXE Boot Storms (Hundreds of Clients)
+
+A classroom or rack powering on at once means hundreds of clients hitting DHCP, TFTP and HTTP in the same few seconds. NetBork is designed for that:
+
+| Concern | How NetBork handles it |
+|---|---|
+| **DHCP storm** | Lock-light `O(1)` lease table + rotating allocator; **offered IPs are held for 60 s**, so DISCOVER retransmits get the same address and two clients are never offered the same IP |
+| **TFTP storm** | Every transfer gets its own UDP socket (RFC 1350 TID); hot bootloaders (`ipxe.efi`, `undionly.kpxe`, `wimboot`...) are served from a **shared in-memory cache** (256 MiB budget, mtime-validated), so 300 clients cost one disk read |
+| **HTTP storm** | Fully async Hyper server, 256 KiB streaming reads, Range/`206` support for `sanboot`, no global locks on the hot path |
+| **Descriptor limits** | Raises the soft open-file limit to the hard limit at startup on Linux/macOS (the common 1024 default is easy to exhaust) and backs off instead of spinning when `accept()` fails |
+| **Observability** | Every in-flight HTTP/TFTP/FTP transfer reports live byte progress (lock-free atomics) streamed to the dashboard once per second |
+
+Validate it on your own hardware with the bundled load generator (against a running server):
+
+```bash
+cargo run --release --example netboot_loadtest -- \
+  --tftp-clients 300 --tftp-file ipxe.efi \
+  --http-clients 200 --http-path netboot/images/<entry>/casper/vmlinuz --http-path netboot/images/<entry>/casper/initrd
+```
+
+The test suite also runs **200 concurrent TFTP + 200 concurrent HTTP clients** with byte-exact verification, plus a **300-client DHCP boot storm**, on every CI run.
+
+> For hundreds of DHCP clients, widen the pool: the generated default is `.100`–`.200` (101 addresses). Any range up to a `/16` works.
+
+## Live Progress for Everything Slow
+
+Long operations run as **background jobs** with byte-accurate progress, smoothed throughput, ETA, and **Cancel**: ISO imports (a full 4.8 GB Windows tree extracts in seconds and cleans up after itself if cancelled), official bootloader downloads, and multi-GB uploads (real upload progress via XHR). A global task tray, a page-top activity bar and per-card progress bars keep you informed on every tab, and jobs survive page reloads.
+
+---
+
 ## Universal Linux & Windows NetBoot
 
 <p align="center">
@@ -94,6 +124,9 @@ Run the built-in live UDP benchmark yourself on any machine:
 2. Drag & drop any **Linux ISO** (Ubuntu, Debian, Fedora, Arch, Alpine) or **Windows 10/11/Server ISO (UDF)** into the **File Servers** tab.
 3. Click **Inspect → Import to NetBoot Menu** — NetBork's built-in pure-Rust ISO9660/UDF reader extracts boot files automatically and builds the HTTP iPXE profile (including dynamic WinPE `startnet.cmd` & `autounattend.xml` injection for Windows!).
 4. Set TFTP to UDP `69`, start **ProxyDHCP** (coexists safely with your existing LAN router) or **Full DHCPv4**, and PXE-boot any BIOS, UEFI x64, ARM64, or UEFI HTTP Boot machine.
+5. **Windows installs:** WinPE boots straight from NetBork over HTTP, but stock WinPE cannot mount HTTP/WebDAV shares and ships no HTTP client. To run Windows Setup over the network, share the extracted ISO folder over SMB and enter its UNC path (plus optional read-only credentials) as the profile's **SMB Install Share** — the injected `startnet.cmd` maps it and launches `setup.exe` automatically.
+
+> Validated end-to-end in QEMU: Ubuntu 24.04.3 live server reaches its installer and Windows 10 1909 boots WinPE via `wimboot`, under both legacy BIOS (iPXE) and UEFI (`ipxe.efi`).
 
 ---
 

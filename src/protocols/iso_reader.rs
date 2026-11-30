@@ -5,6 +5,24 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 const SECTOR_SIZE: u64 = 2048;
+/// Copy buffer for extraction: large enough to stream multi-GB WIMs at disk speed.
+const COPY_BUF_SIZE: usize = 1024 * 1024;
+
+/// Receives extraction progress. All methods default to no-ops so callers only implement what
+/// they need; `is_cancelled` lets long extractions (multi-GB Windows ISOs) be aborted cleanly.
+pub trait ProgressSink: Send + Sync {
+    fn set_total(&self, _bytes: u64, _items: u64) {}
+    fn begin_item(&self, _name: &str) {}
+    fn add_bytes(&self, _n: u64) {}
+    fn finish_item(&self) {}
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+}
+
+/// Progress sink that ignores everything.
+pub struct NoProgress;
+impl ProgressSink for NoProgress {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IsoFileEntry {
@@ -182,7 +200,25 @@ impl IsoArchive {
         }
     }
 
+    /// Size in bytes of a file inside the image (case-insensitive path match).
+    pub fn file_size(&self, iso_path: &str) -> Option<u64> {
+        let target = iso_path.to_lowercase();
+        self.entries
+            .iter()
+            .find(|e| !e.is_dir && e.path.to_lowercase() == target)
+            .map(|e| e.size)
+    }
+
     pub fn extract_file(&mut self, iso_path: &str, dest: &Path) -> Result<u64> {
+        self.extract_file_with_progress(iso_path, dest, &NoProgress)
+    }
+
+    pub fn extract_file_with_progress(
+        &mut self,
+        iso_path: &str,
+        dest: &Path,
+        progress: &dyn ProgressSink,
+    ) -> Result<u64> {
         let target = iso_path.to_lowercase();
         let entry = self
             .entries
@@ -194,17 +230,19 @@ impl IsoArchive {
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        progress.begin_item(&entry.path);
         let mut out = File::create(dest)?;
         let mut written = 0u64;
-        let mut buf = vec![0u8; 256 * 1024];
+        let mut buf = vec![0u8; COPY_BUF_SIZE];
 
         match entry.locator {
             FileLocator::Inline(bytes) => {
                 out.write_all(&bytes)?;
                 written = bytes.len() as u64;
+                progress.add_bytes(written);
             }
             FileLocator::SingleExtent { offset, length } => {
-                written += copy_range(&mut self.file, &mut out, offset, length, &mut buf)?;
+                written += copy_range(&mut self.file, &mut out, offset, length, &mut buf, progress)?;
             }
             FileLocator::MultiExtent(extents) => {
                 let mut remaining = entry.size;
@@ -213,25 +251,38 @@ impl IsoArchive {
                     if to_read == 0 {
                         break;
                     }
-                    written += copy_range(&mut self.file, &mut out, offset, to_read, &mut buf)?;
+                    written += copy_range(&mut self.file, &mut out, offset, to_read, &mut buf, progress)?;
                     remaining -= to_read;
                 }
             }
             FileLocator::Directory => return Err(anyhow!("Target '{}' is a directory", iso_path)),
         }
         out.flush()?;
+        progress.finish_item();
         Ok(written)
     }
 
     pub fn extract_all(&mut self, dest_dir: &Path) -> Result<(usize, u64)> {
+        self.extract_all_with_progress(dest_dir, &NoProgress)
+    }
+
+    pub fn extract_all_with_progress(
+        &mut self,
+        dest_dir: &Path,
+        progress: &dyn ProgressSink,
+    ) -> Result<(usize, u64)> {
         std::fs::create_dir_all(dest_dir)?;
         let files: Vec<IsoFileEntry> = self.entries.iter().filter(|e| !e.is_dir).cloned().collect();
+        progress.set_total(files.iter().map(|f| f.size).sum(), files.len() as u64);
         let mut count = 0usize;
         let mut total = 0u64;
         for f in files {
+            if progress.is_cancelled() {
+                return Err(anyhow!("Extraction cancelled"));
+            }
             let clean = f.path.trim_start_matches('/');
             let out_path = dest_dir.join(clean);
-            total += self.extract_file(&f.path, &out_path)?;
+            total += self.extract_file_with_progress(&f.path, &out_path, progress)?;
             count += 1;
         }
         Ok((count, total))
@@ -244,10 +295,14 @@ fn copy_range(
     offset: u64,
     mut length: u64,
     buf: &mut [u8],
+    progress: &dyn ProgressSink,
 ) -> Result<u64> {
     src.seek(SeekFrom::Start(offset))?;
     let mut total = 0u64;
     while length > 0 {
+        if progress.is_cancelled() {
+            return Err(anyhow!("Extraction cancelled"));
+        }
         let want = (length as usize).min(buf.len());
         let n = src.read(&mut buf[..want])?;
         if n == 0 {
@@ -256,6 +311,7 @@ fn copy_range(
         dst.write_all(&buf[..n])?;
         total += n as u64;
         length -= n as u64;
+        progress.add_bytes(n as u64);
     }
     Ok(total)
 }

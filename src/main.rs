@@ -72,6 +72,8 @@ async fn main() -> Result<()> {
         .with_target(false)
         .init();
 
+    netbork::net_utils::raise_fd_limit();
+
     let cli = Cli::parse();
 
     if let Some(clients) = cli.bench_dhcp {

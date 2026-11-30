@@ -1,5 +1,5 @@
 use crate::net_utils::{guess_mime, safe_join};
-use crate::state::{ActiveTransfer, AppState};
+use crate::state::{AppState, TransferGuard};
 use crate::supervisor::ServiceKind;
 use anyhow::{anyhow, Context, Result};
 use axum::body::Body;
@@ -81,7 +81,9 @@ pub async fn run_http_server(
                 let (stream, peer) = match accepted {
                     Ok(v) => v,
                     Err(e) => {
+                        // e.g. EMFILE under extreme load: back off briefly instead of spinning a core.
                         tracing::warn!("HTTP accept error: {}", e);
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                         continue;
                     }
                 };
@@ -149,13 +151,22 @@ pub async fn handle_request(
         state.counters.http_requests.fetch_add(1, Ordering::Relaxed);
     }
 
-    let cfg = state.config.read().await.clone();
+    // Read only what this request needs while holding the shared read lock, instead of cloning
+    // the whole configuration on every request (matters when hundreds of clients boot at once).
+    let cfg_guard = state.config.read().await;
+    let root = PathBuf::from(&cfg_guard.http_files.root_dir);
+    let boot_root = cfg_guard.bootloaders_dir();
+    let webdav_enabled = cfg_guard.http_files.enable_webdav;
+    let read_only = cfg_guard.http_files.read_only;
+    let dir_listing = cfg_guard.http_files.enable_directory_listing;
+    let max_upload_mb = cfg_guard.http_files.max_upload_mb;
 
     // Dynamic NetBoot virtual endpoints served straight from the fast HTTP file server
     if method == Method::GET || method == Method::HEAD {
         if decoded_path == "/netboot/boot.ipxe" || decoded_path == "/boot.ipxe" {
             let query = uri.query().unwrap_or("");
-            let script = crate::protocols::netboot::generate_ipxe_menu(&cfg, query);
+            let script = crate::protocols::netboot::generate_ipxe_menu(&cfg_guard, query);
+            drop(cfg_guard);
             state.counters.netboot_boots.fetch_add(1, Ordering::Relaxed);
             state
                 .emit_event(
@@ -169,7 +180,9 @@ pub async fn handle_request(
         }
         if let Some(rest) = decoded_path.strip_prefix("/netboot/entry/") {
             if let Some(entry_id) = rest.strip_suffix(".ipxe") {
-                if let Some(script) = crate::protocols::netboot::generate_entry_script(&cfg, entry_id) {
+                let script = crate::protocols::netboot::generate_entry_script(&cfg_guard, entry_id);
+                drop(cfg_guard);
+                if let Some(script) = script {
                     state.counters.netboot_boots.fetch_add(1, Ordering::Relaxed);
                     state
                         .emit_event(
@@ -186,14 +199,17 @@ pub async fn handle_request(
         }
         if let Some(rest) = decoded_path.strip_prefix("/netboot/winpe/") {
             if let Some((entry_id, filename)) = rest.split_once('/') {
-                if let Some(content) = crate::protocols::netboot::generate_winpe_virtual_file(&cfg, entry_id, filename) {
+                let content =
+                    crate::protocols::netboot::generate_winpe_virtual_file(&cfg_guard, entry_id, filename);
+                drop(cfg_guard);
+                if let Some(content) = content {
                     return text_response(StatusCode::OK, "text/plain; charset=utf-8", content, method == Method::HEAD);
                 }
                 return simple_response(StatusCode::NOT_FOUND, "WinPE virtual script not found");
             }
         }
         if let Some(rest) = decoded_path.strip_prefix("/bootloaders/") {
-            let boot_root = cfg.bootloaders_dir();
+            drop(cfg_guard);
             if let Ok(file_path) = safe_join(&boot_root, rest) {
                 if file_path.is_file() {
                     return serve_file(state, peer, &file_path, req.headers(), method == Method::HEAD).await;
@@ -202,10 +218,7 @@ pub async fn handle_request(
             return simple_response(StatusCode::NOT_FOUND, "Bootloader asset not found");
         }
     }
-
-    let root = PathBuf::from(&cfg.http_files.root_dir);
-    let webdav_enabled = cfg.http_files.enable_webdav;
-    let read_only = cfg.http_files.read_only;
+    drop(cfg_guard);
 
     if is_webdav_method && !webdav_enabled {
         return simple_response(StatusCode::METHOD_NOT_ALLOWED, "WebDAV is disabled");
@@ -244,7 +257,7 @@ pub async fn handle_request(
             if target.is_file() {
                 serve_file(state, peer, &target, req.headers(), is_head).await
             } else if target.is_dir() {
-                if cfg.http_files.enable_directory_listing {
+                if dir_listing {
                     serve_directory_html(&target, &decoded_path, is_head).await
                 } else {
                     simple_response(StatusCode::FORBIDDEN, "Directory listing disabled")
@@ -257,7 +270,7 @@ pub async fn handle_request(
             if read_only {
                 return simple_response(StatusCode::FORBIDDEN, "Server is in read-only mode");
             }
-            handle_put(state, peer, &target, &decoded_path, req.into_body(), cfg.http_files.max_upload_mb).await
+            handle_put(state, peer, &target, &decoded_path, req.into_body(), max_upload_mb).await
         }
         "DELETE" => {
             if read_only {
@@ -409,108 +422,66 @@ async fn serve_file(
     }
 
     let limited = file.take(content_len);
-    let stream = ReaderStream::with_capacity(limited, 64 * 1024);
+    // 256 KiB reads: 4x fewer blocking-pool round trips than 64 KiB for multi-GB WIM/ISO streams.
+    let stream = ReaderStream::with_capacity(limited, 256 * 1024);
 
-    let transfer_id = Uuid::new_v4().to_string();
-    let track_transfer = content_len > 1024 * 1024;
-    if track_transfer {
-        state
-            .register_transfer(ActiveTransfer {
-                id: transfer_id.clone(),
-                protocol: "HTTP".to_string(),
-                client: peer.ip().to_string(),
-                direction: "download".to_string(),
-                filename: path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                bytes_transferred: 0,
-                total_bytes: Some(content_len),
-                started_at: Utc::now(),
-            })
-            .await;
-    }
+    // Only surface sizeable downloads (kernels, initrds, WIMs, ISOs) in the live transfer list.
+    let guard = if content_len > 1024 * 1024 {
+        Some(state.begin_transfer(
+            "HTTP",
+            peer.ip().to_string(),
+            "download",
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            Some(content_len),
+        ))
+    } else {
+        None
+    };
 
-    let st_c = state.clone();
-    let tid_c = transfer_id.clone();
-    let mut sent_total = 0u64;
-    let counted_stream = async_stream_bytes(stream, st_c, tid_c, track_transfer, &mut sent_total);
-
-    builder.body(Body::from_stream(counted_stream)).unwrap()
+    builder
+        .body(Body::from_stream(CountedStream {
+            inner: stream,
+            state,
+            guard,
+        }))
+        .unwrap()
 }
 
-fn async_stream_bytes<S>(
-    stream: S,
+/// Byte-counting body stream: feeds global TX counters and the live transfer progress, and
+/// unregisters the transfer as soon as the body completes or the client disconnects.
+struct CountedStream<S> {
+    inner: S,
     state: Arc<AppState>,
-    transfer_id: String,
-    track: bool,
-    _sent_ref: &mut u64,
-) -> impl futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static
+    guard: Option<TransferGuard>,
+}
+
+impl<S> futures_util::Stream for CountedStream<S>
 where
-    S: futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + Unpin + 'static,
+    S: futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Unpin,
 {
-    let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let sent_c = sent.clone();
-    let state_finish = state.clone();
-    let tid_finish = transfer_id.clone();
+    type Item = std::io::Result<bytes::Bytes>;
 
-    struct CleanupStream<S> {
-        inner: S,
-        state: Arc<AppState>,
-        sent: Arc<std::sync::atomic::AtomicU64>,
-        transfer_id: String,
-        track: bool,
-        finished: bool,
-    }
-
-    impl<S: futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Unpin> futures_util::Stream
-        for CleanupStream<S>
-    {
-        type Item = std::io::Result<bytes::Bytes>;
-
-        fn poll_next(
-            mut self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Option<Self::Item>> {
-            match std::pin::Pin::new(&mut self.inner).poll_next(cx) {
-                std::task::Poll::Ready(Some(Ok(chunk))) => {
-                    let n = chunk.len() as u64;
-                    self.state.counters.bytes_tx.fetch_add(n, Ordering::Relaxed);
-                    self.sent.fetch_add(n, Ordering::Relaxed);
-                    std::task::Poll::Ready(Some(Ok(chunk)))
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_next(cx);
+        match &polled {
+            std::task::Poll::Ready(Some(Ok(chunk))) => {
+                let n = chunk.len() as u64;
+                self.state.counters.bytes_tx.fetch_add(n, Ordering::Relaxed);
+                if let Some(g) = &self.guard {
+                    g.add(n);
                 }
-                std::task::Poll::Ready(None) => {
-                    if self.track && !self.finished {
-                        self.finished = true;
-                        let st = self.state.clone();
-                        let tid = self.transfer_id.clone();
-                        tokio::spawn(async move { st.finish_transfer(&tid).await });
-                    }
-                    std::task::Poll::Ready(None)
-                }
-                other => other,
             }
-        }
-    }
-
-    impl<S> Drop for CleanupStream<S> {
-        fn drop(&mut self) {
-            if self.track && !self.finished {
-                self.finished = true;
-                let st = self.state.clone();
-                let tid = self.transfer_id.clone();
-                tokio::spawn(async move { st.finish_transfer(&tid).await });
+            std::task::Poll::Ready(None) | std::task::Poll::Ready(Some(Err(_))) => {
+                self.guard = None;
             }
+            std::task::Poll::Pending => {}
         }
-    }
-
-    CleanupStream {
-        inner: stream,
-        state: state_finish,
-        sent: sent_c,
-        transfer_id: tid_finish,
-        track,
-        finished: false,
+        polled
     }
 }
 
@@ -574,11 +545,19 @@ async fn handle_put(
     let max_bytes = max_mb.saturating_mul(1024 * 1024);
     let mut written = 0u64;
     let mut stream = body.into_data_stream();
+    let guard = state.begin_transfer(
+        "HTTP",
+        peer.ip().to_string(),
+        "upload",
+        decoded_path.to_string(),
+        None,
+    );
 
     while let Some(chunk_res) = stream.next().await {
         match chunk_res {
             Ok(chunk) => {
                 written += chunk.len() as u64;
+                guard.set(written);
                 if max_bytes > 0 && written > max_bytes {
                     let _ = tokio::fs::remove_file(target).await;
                     return simple_response(StatusCode::PAYLOAD_TOO_LARGE, "Upload exceeds max_upload_mb");
