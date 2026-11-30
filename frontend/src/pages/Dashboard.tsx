@@ -15,10 +15,21 @@ import {
 } from 'lucide-react';
 import { apiFetch, formatBps, formatBytes } from '../api/client';
 import type { ThroughputPoint } from '../App';
-import type { MetricsSnapshot, OverviewResponse, ServiceStatus, TelemetryEvent } from '../types';
+import type {
+  ActiveTransfer,
+  MetricsSnapshot,
+  OverviewResponse,
+  ServiceStatus,
+  TelemetryEvent,
+} from '../types';
+import { ProgressBar, ProgressStats, Spinner } from '../components/Loaders';
+
+/** Max transfers rendered individually; the rest are summarised (keeps 500-client storms smooth). */
+const MAX_TRANSFER_ROWS = 40;
 
 interface Props {
   overview: OverviewResponse | null;
+  transfers: ActiveTransfer[];
   metrics: MetricsSnapshot | null;
   events: TelemetryEvent[];
   history: ThroughputPoint[];
@@ -28,6 +39,7 @@ interface Props {
 
 export default function DashboardPage({
   overview,
+  transfers,
   metrics,
   events,
   history,
@@ -205,35 +217,7 @@ export default function DashboardPage({
 
       {/* Active Transfers + Live Event Stream */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-        <div className="bg-[#0c1322] border border-slate-800/80 rounded-2xl p-5">
-          <h2 className="text-sm font-semibold text-white mb-3">
-            Active Transfers ({overview?.transfers?.length ?? 0})
-          </h2>
-          {overview?.transfers && overview.transfers.length > 0 ? (
-            <div className="space-y-3 max-h-64 overflow-y-auto pr-1 netbork-scroll">
-              {overview.transfers.map((tr) => (
-                <div
-                  key={tr.id}
-                  className="p-3 rounded-xl bg-slate-900/80 border border-slate-800 text-xs"
-                >
-                  <div className="flex items-center justify-between mb-1">
-                    <span className="font-mono text-cyan-400 font-semibold">{tr.protocol}</span>
-                    <span className="text-slate-400 font-mono">{tr.client}</span>
-                  </div>
-                  <div className="text-slate-200 truncate font-medium">{tr.filename}</div>
-                  <div className="text-slate-500 mt-1 font-mono">
-                    {tr.direction} · {formatBytes(tr.bytes_transferred)}
-                    {tr.total_bytes ? ` / ${formatBytes(tr.total_bytes)}` : ''}
-                  </div>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="py-10 text-center text-xs text-slate-500">
-              No active large transfers in flight
-            </div>
-          )}
-        </div>
+        <TransfersPanel transfers={transfers} />
 
         <div className="lg:col-span-2 bg-[#0c1322] border border-slate-800/80 rounded-2xl p-5">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
@@ -381,14 +365,14 @@ function ServiceCard({
               onClick={() => onAction(svc.id, 'restart')}
               className="flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 transition cursor-pointer disabled:opacity-50"
             >
-              <RefreshCw className="w-3.5 h-3.5" /> Restart
+              {busy ? <Spinner className="w-3.5 h-3.5" /> : <RefreshCw className="w-3.5 h-3.5" />} Restart
             </button>
             <button
               disabled={busy}
               onClick={() => onAction(svc.id, 'stop')}
               className="flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 transition cursor-pointer disabled:opacity-50"
             >
-              <Square className="w-3 h-3" /> Stop
+              {busy ? <Spinner className="w-3.5 h-3.5" /> : <Square className="w-3 h-3" />} Stop
             </button>
           </>
         ) : (
@@ -397,7 +381,8 @@ function ServiceCard({
             onClick={() => onAction(svc.id, 'start')}
             className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 border border-cyan-500/30 transition cursor-pointer disabled:opacity-50"
           >
-            <Play className="w-3.5 h-3.5" /> Start Service
+            {busy ? <Spinner className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}{' '}
+            {busy ? 'Starting...' : 'Start Service'}
           </button>
         )}
       </div>
@@ -461,6 +446,94 @@ function ThroughputChart({ points }: { points: ThroughputPoint[] }) {
         <span>Peak scale: {formatBps(maxVal)}</span>
         <span>Live</span>
       </div>
+    </div>
+  );
+}
+
+/** Live transfer list: per-client progress bars with throughput & ETA, pushed every second. */
+function TransfersPanel({ transfers }: { transfers: ActiveTransfer[] }) {
+  const sorted = [...transfers].sort((a, b) => {
+    const fa = a.total_bytes ? a.bytes_transferred / a.total_bytes : 0;
+    const fb = b.total_bytes ? b.bytes_transferred / b.total_bytes : 0;
+    return fb - fa;
+  });
+  const shown = sorted.slice(0, MAX_TRANSFER_ROWS);
+  const hidden = sorted.length - shown.length;
+  const totalBytes = transfers.reduce((acc, t) => acc + (t.total_bytes ?? 0), 0);
+  const doneBytes = transfers.reduce((acc, t) => acc + t.bytes_transferred, 0);
+  const clients = new Set(transfers.map((t) => t.client)).size;
+
+  return (
+    <div className="bg-[#0c1322] border border-slate-800/80 rounded-2xl p-5">
+      <div className="flex items-center justify-between mb-3 gap-2">
+        <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+          {transfers.length > 0 && <Spinner className="w-3.5 h-3.5 text-cyan-300" />}
+          Active Transfers ({transfers.length})
+        </h2>
+        {transfers.length > 0 && (
+          <span className="text-[11px] font-mono text-slate-400">{clients} client(s)</span>
+        )}
+      </div>
+      {transfers.length > 0 ? (
+        <>
+          {transfers.length > 1 && totalBytes > 0 && (
+            <div className="mb-3 space-y-1">
+              <ProgressBar value={doneBytes / totalBytes} size="sm" label="All transfers" />
+              <div className="text-[10px] font-mono text-slate-500">
+                {formatBytes(doneBytes)} / {formatBytes(totalBytes)} across all transfers
+              </div>
+            </div>
+          )}
+          <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1 netbork-scroll">
+            {shown.map((tr) => {
+              const frac = tr.total_bytes ? tr.bytes_transferred / tr.total_bytes : null;
+              const secs = (tr.elapsed_ms ?? 0) / 1000;
+              const rate = secs > 0.5 ? tr.bytes_transferred / secs : 0;
+              return (
+                <div
+                  key={tr.id}
+                  className="p-3 rounded-xl bg-slate-900/80 border border-slate-800 text-xs space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 font-mono font-semibold">
+                      <span className="text-cyan-400">{tr.protocol}</span>
+                      <span className="text-slate-500">{tr.direction === 'upload' ? '↑' : '↓'}</span>
+                    </span>
+                    <span className="text-slate-400 font-mono truncate">{tr.client}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-200 truncate font-medium">{tr.filename}</span>
+                    {frac != null && (
+                      <span className="font-mono text-cyan-300 tabular-nums shrink-0">
+                        {Math.floor(frac * 100)}%
+                      </span>
+                    )}
+                  </div>
+                  <ProgressBar
+                    value={frac}
+                    size="sm"
+                    tone={tr.direction === 'upload' ? 'violet' : 'cyan'}
+                    label={tr.filename}
+                  />
+                  <ProgressStats
+                    done={tr.bytes_transferred}
+                    total={tr.total_bytes ?? 0}
+                    rate={rate}
+                    elapsedMs={tr.elapsed_ms}
+                  />
+                </div>
+              );
+            })}
+            {hidden > 0 && (
+              <div className="text-center text-[11px] text-slate-500 font-mono py-1">
+                + {hidden} more transfer(s) in flight
+              </div>
+            )}
+          </div>
+        </>
+      ) : (
+        <div className="py-10 text-center text-xs text-slate-500">No active large transfers in flight</div>
+      )}
     </div>
   );
 }

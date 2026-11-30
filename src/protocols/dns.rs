@@ -170,11 +170,15 @@ pub async fn run_dns_server(
                         if *sd_tcp.borrow() { break; }
                     }
                     accepted = listener.accept() => {
-                        if let Ok((stream, peer)) = accepted {
-                            let st = st_tcp.clone();
-                            tokio::spawn(async move {
-                                let _ = handle_tcp_dns(st, stream, peer).await;
-                            });
+                        match accepted {
+                            Ok((stream, peer)) => {
+                                let st = st_tcp.clone();
+                                tokio::spawn(async move {
+                                    let _ = handle_tcp_dns(st, stream, peer).await;
+                                });
+                            }
+                            // Back off on EMFILE & co. instead of busy-looping.
+                            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
                         }
                     }
                 }

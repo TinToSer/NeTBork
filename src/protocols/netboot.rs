@@ -1,6 +1,6 @@
 use crate::config::{AppConfig, NetBootEntry, NetBootOsType};
 use crate::net_utils::normalize_mac;
-use crate::protocols::iso_reader::{IsoArchive, IsoInspectionResult};
+use crate::protocols::iso_reader::{IsoArchive, IsoInspectionResult, ProgressSink};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -92,7 +92,18 @@ pub fn list_bootloader_assets(cfg: &AppConfig) -> Vec<BootloaderAssetInfo> {
         .collect()
 }
 
-pub async fn download_bootloader_asset(cfg: &AppConfig, filename: &str) -> Result<BootloaderAssetInfo> {
+pub fn is_known_bootloader(filename: &str) -> bool {
+    known_bootloaders().iter().any(|(f, ..)| *f == filename)
+}
+
+pub async fn download_bootloader_asset(
+    cfg: &AppConfig,
+    filename: &str,
+    progress: &dyn ProgressSink,
+) -> Result<BootloaderAssetInfo> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
     let (_, _, _, _, url) = known_bootloaders()
         .into_iter()
         .find(|(f, _, _, _, _)| *f == filename)
@@ -103,8 +114,10 @@ pub async fn download_bootloader_asset(cfg: &AppConfig, filename: &str) -> Resul
 
     let client = reqwest::Client::builder()
         .user_agent(concat!("NetBork/", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_secs(60))
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(300))
         .build()?;
+    progress.begin_item(url);
     let resp = client
         .get(url)
         .send()
@@ -113,9 +126,33 @@ pub async fn download_bootloader_asset(cfg: &AppConfig, filename: &str) -> Resul
     if !resp.status().is_success() {
         return Err(anyhow!("Download failed with HTTP {}", resp.status()));
     }
-    let bytes = resp.bytes().await?;
+    progress.set_total(resp.content_length().unwrap_or(0), 1);
+
+    // Stream to a temp file and atomically rename, so PXE clients never see a torn bootloader.
     let dest = dir.join(filename);
-    tokio::fs::write(&dest, &bytes).await?;
+    let tmp = dir.join(format!(".{}.part", filename));
+    let mut out = tokio::fs::File::create(&tmp).await?;
+    let mut stream = resp.bytes_stream();
+    let stream_res: Result<()> = async {
+        while let Some(chunk) = stream.next().await {
+            if progress.is_cancelled() {
+                return Err(anyhow!("Download cancelled"));
+            }
+            let chunk = chunk?;
+            out.write_all(&chunk).await?;
+            progress.add_bytes(chunk.len() as u64);
+        }
+        out.flush().await?;
+        Ok(())
+    }
+    .await;
+    drop(out);
+    if let Err(e) = stream_res {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+    tokio::fs::rename(&tmp, &dest).await?;
+    progress.finish_item();
 
     list_bootloader_assets(cfg)
         .into_iter()
@@ -446,37 +483,81 @@ pub fn generate_winpe_virtual_file(cfg: &AppConfig, entry_id: &str, filename: &s
             } else {
                 ""
             };
+            // Stock WinPE has no WebClient service (so no WebDAV mounts) and no HTTP client
+            // (no curl/PowerShell/bitsadmin) — verified on real Windows 10 PE. An SMB share is
+            // the reliable network install source, so it is tried first when configured.
+            let smb = entry.smb_share.trim().replace('/', "\\");
+            let smb_block = if smb.is_empty() {
+                String::new()
+            } else {
+                let creds = if entry.smb_user.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " \"{}\" /user:\"{}\"",
+                        cmd_quoted(&entry.smb_password),
+                        cmd_quoted(entry.smb_user.trim())
+                    )
+                };
+                format!(
+                    "echo Mapping SMB installation source {echo_smb} to Z: ...\r\n\
+                     net use Z: \"{smb}\"{creds} /persistent:no\r\n\
+                     dir Z:\\ >nul 2>&1\r\n\
+                     if not errorlevel 1 goto :mapped\r\n\
+                     echo [WARN] SMB mapping failed; trying WebDAV next.\r\n",
+                    echo_smb = cmd_echo(&smb),
+                    smb = cmd_quoted(&smb),
+                    creds = creds
+                )
+            };
+            let share_hint = if share_rel.is_empty() {
+                "the extracted ISO root".to_string()
+            } else {
+                format!("[NetBork shared files]\\{}", share_rel.replace('/', "\\"))
+            };
             let cmd = format!(
                 "@echo off\r\n\
                  echo ============================================================\r\n\
                  echo   NetBork Windows Network Setup Bootstrapper\r\n\
                  echo   Profile: {name}\r\n\
-                 echo   Source : {url}\r\n\
                  echo ============================================================\r\n\
                  echo Initializing WinPE network stack...\r\n\
                  wpeinit\r\n\
-                 ping -n 3 127.0.0.1 >nul\r\n\
-                 echo Mapping NetBork WebDAV installation source to Z:...\r\n\
-                 net use Z: \"{url}\" /persistent:no\r\n\
+                 ping -n 4 127.0.0.1 >nul\r\n\
+                 {smb_block}\
+                 echo Trying NetBork WebDAV source {echo_url} ...\r\n\
+                 net use Z: \"{url}\" /persistent:no >nul 2>&1\r\n\
+                 dir Z:\\ >nul 2>&1\r\n\
+                 if not errorlevel 1 goto :mapped\r\n\
+                 goto :nosource\r\n\
+                 :mapped\r\n\
                  if exist Z:\\setup.exe (\r\n\
-                     echo Launching Windows Setup from Z:\\setup.exe...\r\n\
+                     echo Launching Windows Setup from Z:\\setup.exe ...\r\n\
                      Z:\\setup.exe{unattend}\r\n\
-                     goto :done\r\n\
+                     goto :eof\r\n\
                  )\r\n\
                  if exist Z:\\sources\\setup.exe (\r\n\
-                     echo Launching Windows Setup from Z:\\sources\\setup.exe...\r\n\
+                     echo Launching Windows Setup from Z:\\sources\\setup.exe ...\r\n\
                      Z:\\sources\\setup.exe{unattend}\r\n\
-                     goto :done\r\n\
+                     goto :eof\r\n\
                  )\r\n\
+                 echo [WARN] Z: is mapped but has no setup.exe - point the share at the extracted ISO root.\r\n\
+                 goto :shell\r\n\
+                 :nosource\r\n\
                  echo.\r\n\
-                 echo [INFO] WebDAV drive Z: not mounted (standard WinPE omits WebClient service).\r\n\
-                 echo [TIP ] You can connect via SMB share, or download directly via curl/PowerShell from:\r\n\
-                 echo        {url}\r\n\
+                 echo [INFO] No Windows installation source could be mapped.\r\n\
+                 echo        Stock WinPE cannot mount HTTP/WebDAV shares and has no HTTP client.\r\n\
+                 echo        Share this folder over SMB: {hint}\r\n\
+                 echo        then set the SMB install share on this NetBork profile, or map it by hand:\r\n\
+                 echo            net use Z: \\\\SERVER\\SHARE   then   Z:\\setup.exe\r\n\
+                 :shell\r\n\
                  echo Dropping to interactive WinPE command prompt...\r\n\
-                 cmd.exe\r\n\
-                 :done\r\n",
-                name = entry.name,
-                url = share_url,
+                 cmd.exe\r\n",
+                name = cmd_echo(&entry.name),
+                smb_block = smb_block,
+                echo_url = cmd_echo(&share_url),
+                url = cmd_quoted(&share_url),
+                hint = cmd_echo(&share_hint),
                 unattend = unattend_flag
             );
             Some(cmd)
@@ -490,6 +571,28 @@ pub fn generate_winpe_virtual_file(cfg: &AppConfig, entry_id: &str, filename: &s
         }
         _ => None,
     }
+}
+
+/// Escapes text for an unquoted `echo` in a .cmd file (metacharacters + `%` expansion).
+fn cmd_echo(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '^' | '&' | '|' | '<' | '>' | '(' | ')' => {
+                out.push('^');
+                out.push(c);
+            }
+            '%' => out.push_str("%%"),
+            '\r' | '\n' => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escapes text placed inside double quotes in a .cmd file (only `%` expands there; `"` can't be nested).
+fn cmd_quoted(s: &str) -> String {
+    s.replace('"', "").replace('%', "%%").replace(['\r', '\n'], "")
 }
 
 fn sanitize_label(id: &str) -> String {
@@ -521,12 +624,14 @@ pub fn import_iso_image(
     iso_virtual_rel: &str,
     entry_name: Option<String>,
     extract_full_tree: bool,
+    progress: &dyn ProgressSink,
 ) -> Result<IsoImportResult> {
     let filename = iso_fs_path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "image.iso".to_string());
 
+    progress.begin_item("Reading ISO directory tree");
     let mut archive = IsoArchive::open(iso_fs_path)?;
     let inspection = archive.inspect(&filename);
 
@@ -549,27 +654,46 @@ pub fn import_iso_image(
     let mut extracted_files = 0usize;
     let mut extracted_bytes = 0u64;
 
-    if extract_full_tree {
-        let (c, b) = archive.extract_all(&dest_dir)?;
-        extracted_files = c;
-        extracted_bytes = b;
-    } else {
-        let candidates = [
-            inspection.detected_boot_files.kernel.as_deref(),
-            inspection.detected_boot_files.initrd.as_deref(),
-            inspection.detected_boot_files.bcd.as_deref(),
-            inspection.detected_boot_files.boot_sdi.as_deref(),
-            inspection.detected_boot_files.boot_wim.as_deref(),
-        ];
-        for path_opt in candidates {
-            if let Some(p) = path_opt {
+    let extraction: Result<()> = (|| {
+        if extract_full_tree {
+            let (c, b) = archive.extract_all_with_progress(&dest_dir, progress)?;
+            extracted_files = c;
+            extracted_bytes = b;
+        } else {
+            let candidates: Vec<&str> = [
+                inspection.detected_boot_files.kernel.as_deref(),
+                inspection.detected_boot_files.initrd.as_deref(),
+                inspection.detected_boot_files.bcd.as_deref(),
+                inspection.detected_boot_files.boot_sdi.as_deref(),
+                inspection.detected_boot_files.boot_wim.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            let total: u64 = candidates.iter().filter_map(|p| archive.file_size(p)).sum();
+            progress.set_total(total, candidates.len() as u64);
+            for p in candidates {
+                if progress.is_cancelled() {
+                    return Err(anyhow!("Import cancelled"));
+                }
                 let target = dest_dir.join(p.trim_start_matches('/'));
-                if let Ok(n) = archive.extract_file(p, &target) {
-                    extracted_files += 1;
-                    extracted_bytes += n;
+                match archive.extract_file_with_progress(p, &target, progress) {
+                    Ok(n) => {
+                        extracted_files += 1;
+                        extracted_bytes += n;
+                    }
+                    Err(e) if progress.is_cancelled() => return Err(e),
+                    Err(e) => tracing::warn!("Skipping '{}' from {}: {:#}", p, filename, e),
                 }
             }
         }
+        Ok(())
+    })();
+
+    if let Err(e) = extraction {
+        // Never leave half-extracted multi-GB trees behind on cancel/failure.
+        let _ = std::fs::remove_dir_all(&dest_dir);
+        return Err(e);
     }
 
     let display_name = entry_name
@@ -625,6 +749,9 @@ pub fn import_iso_image(
             inject_winpe_script: true,
             custom_script: String::new(),
             san_url: String::new(),
+            smb_share: String::new(),
+            smb_user: String::new(),
+            smb_password: String::new(),
         }
     } else {
         let k_rel = inspection
@@ -672,6 +799,9 @@ pub fn import_iso_image(
             inject_winpe_script: false,
             custom_script: String::new(),
             san_url: format!("${{base}}/{}", iso_virtual_rel.trim_start_matches('/')),
+            smb_share: String::new(),
+            smb_user: String::new(),
+            smb_password: String::new(),
         }
     };
 

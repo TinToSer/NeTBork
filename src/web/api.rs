@@ -4,9 +4,10 @@ use crate::config::{
 };
 use crate::net_utils::{guess_mime, list_interfaces, normalize_mac, safe_join};
 use crate::protocols::iso_reader::IsoArchive;
+use crate::jobs::spawn_job;
 use crate::protocols::netboot::{
     download_bootloader_asset, generate_entry_script, generate_ipxe_menu, import_iso_image,
-    list_bootloader_assets,
+    is_known_bootloader, list_bootloader_assets,
 };
 use crate::state::AppState;
 use crate::supervisor::ServiceKind;
@@ -69,6 +70,10 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/netboot/iso/inspect", post(inspect_iso_api))
         .route("/netboot/iso/import", post(import_iso_api))
         .route("/netboot/preview", get(preview_netboot))
+        // Background jobs (ISO import, bootloader downloads) with live progress
+        .route("/jobs", get(list_jobs))
+        .route("/jobs/{id}", get(get_job))
+        .route("/jobs/{id}/cancel", post(cancel_job))
         // TLS
         .route("/tls/regenerate", post(regenerate_tls))
         // WebSocket live stream
@@ -85,7 +90,7 @@ async fn get_overview(State(state): State<Arc<AppState>>) -> Json<serde_json::Va
     let cfg = state.config.read().await.clone();
     let metrics = state.metrics_snapshot().await;
     let services = state.supervisor.list_statuses().await;
-    let transfers = state.transfers.read().await.clone();
+    let transfers = state.transfers.snapshot();
     let events: Vec<_> = state.events.read().await.iter().rev().take(60).cloned().collect();
     let interfaces = list_interfaces();
 
@@ -315,17 +320,43 @@ async fn upload_files(
             .map(|s| s.to_string_lossy().into_owned())
             .ok_or_else(|| err_resp(StatusCode::BAD_REQUEST, "Invalid filename"))?;
         let target = dest_dir.join(&safe_name);
-        let mut file = tokio::fs::File::create(&target)
+        // Stream into a hidden .part file and rename on success, so an aborted multi-GB upload
+        // never leaves a truncated ISO that looks valid to the NetBoot importer.
+        let part = dest_dir.join(format!(".{}.part", safe_name));
+        let mut file = tokio::fs::File::create(&part)
             .await
             .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let guard = state.begin_transfer("HTTP", "Web UI".to_string(), "upload", safe_name.clone(), None);
         let mut size = 0u64;
-        while let Ok(Some(chunk)) = field.chunk().await {
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-            size += chunk.len() as u64;
+        let copy_res: Result<(), String> = async {
+            loop {
+                match field.chunk().await {
+                    Ok(Some(chunk)) => {
+                        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+                        size += chunk.len() as u64;
+                        guard.add(chunk.len() as u64);
+                        state
+                            .counters
+                            .bytes_rx
+                            .fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Ok(None) => break,
+                    Err(e) => return Err(format!("Upload interrupted: {}", e)),
+                }
+            }
+            file.flush().await.map_err(|e| e.to_string())
         }
-        let _ = file.flush().await;
+        .await;
+        drop(file);
+        drop(guard);
+        if let Err(e) = copy_res {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(err_resp(StatusCode::BAD_REQUEST, e));
+        }
+        if let Err(e) = tokio::fs::rename(&part, &target).await {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e));
+        }
         uploaded.push(json!({ "name": safe_name, "size": size }));
     }
 
@@ -742,18 +773,59 @@ async fn delete_netboot_entry(
     Ok(Json(json!({ "ok": true })))
 }
 
+/// Starts a background download job for an official bootloader; progress streams over the WebSocket.
 async fn fetch_bootloader(
     State(state): State<Arc<AppState>>,
     AxumPath(filename): AxumPath<String>,
 ) -> ApiResult<serde_json::Value> {
+    if !is_known_bootloader(&filename) {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            format!("Unknown bootloader asset '{}'", filename),
+        ));
+    }
     let cfg = state.config.read().await.clone();
-    let info = download_bootloader_asset(&cfg, &filename)
-        .await
-        .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
-    state
-        .emit_event("netboot", "info", None, format!("Downloaded bootloader '{}'", filename))
-        .await;
-    Ok(Json(json!({ "ok": true, "asset": info })))
+    let job = spawn_job(
+        &state,
+        "bootloader_download",
+        format!("Download {}", filename),
+        move |job| async move {
+            let info = download_bootloader_asset(&cfg, &filename, &*job).await?;
+            Ok(json!({ "asset": info }))
+        },
+    );
+    Ok(Json(json!({ "ok": true, "job": job })))
+}
+
+// ============================================================================
+// Background Jobs API
+// ============================================================================
+
+async fn list_jobs(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    Json(json!({ "jobs": state.jobs.list() }))
+}
+
+async fn get_job(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let job = state
+        .jobs
+        .get(&id)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Job not found"))?;
+    Ok(Json(json!(job.snapshot())))
+}
+
+async fn cancel_job(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let job = state
+        .jobs
+        .get(&id)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Job not found"))?;
+    job.request_cancel();
+    Ok(Json(json!({ "ok": true, "job": job.snapshot() })))
 }
 
 async fn upload_bootloader(
@@ -826,6 +898,9 @@ struct IsoImportReq {
     extract_full_tree: bool,
 }
 
+/// Starts a background ISO import job (directory scan + boot file / full tree extraction).
+/// Returns immediately with the job snapshot; byte-level progress streams over the WebSocket
+/// and the job can be cancelled via `POST /api/jobs/{id}/cancel`.
 async fn import_iso_api(
     State(state): State<Arc<AppState>>,
     Json(req): Json<IsoImportReq>,
@@ -833,27 +908,35 @@ async fn import_iso_api(
     let cfg = state.config.read().await.clone();
     let root = PathBuf::from(&cfg.http_files.root_dir);
     let iso_fs = safe_join(&root, &req.iso_path).map_err(|e| err_resp(StatusCode::FORBIDDEN, e))?;
-    let rel_iso = req.iso_path.clone();
-    let cfg_c = cfg.clone();
-
-    let result = tokio::task::spawn_blocking(move || {
-        import_iso_image(&cfg_c, &iso_fs, &rel_iso, req.entry_name, req.extract_full_tree)
-    })
-    .await
-    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
-    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
-
-    {
-        let mut wcfg = state.config.write().await;
-        wcfg.netboot.entries.push(result.created_entry.clone());
+    if !iso_fs.is_file() {
+        return Err(err_resp(StatusCode::NOT_FOUND, "ISO image not found"));
     }
-    state
-        .save_config()
-        .await
-        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let iso_name = iso_fs
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| req.iso_path.clone());
+    let title = if req.extract_full_tree {
+        format!("Import {} (full tree)", iso_name)
+    } else {
+        format!("Import {} (boot files)", iso_name)
+    };
 
-    state
-        .emit_event(
+    let st = state.clone();
+    let job = spawn_job(&state, "iso_import", title, move |job| async move {
+        let rel_iso = req.iso_path.clone();
+        let job_c = job.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            import_iso_image(&cfg, &iso_fs, &rel_iso, req.entry_name, req.extract_full_tree, &*job_c)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Import task panicked: {}", e))??;
+
+        {
+            let mut wcfg = st.config.write().await;
+            wcfg.netboot.entries.push(result.created_entry.clone());
+        }
+        st.save_config().await?;
+        st.emit_event(
             "netboot",
             "info",
             None,
@@ -863,8 +946,10 @@ async fn import_iso_api(
             ),
         )
         .await;
+        Ok(json!(result))
+    });
 
-    Ok(Json(json!(result)))
+    Ok(Json(json!({ "ok": true, "job": job })))
 }
 
 #[derive(Deserialize)]

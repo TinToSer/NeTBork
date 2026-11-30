@@ -19,11 +19,21 @@ import { apiFetch, formatBytes } from '../api/client';
 import type {
   BootloaderAssetInfo,
   IsoInspectionResult,
+  JobSnapshot,
   NetBootConfig,
   NetBootEntry,
   NetBootOsType,
   OverviewResponse,
 } from '../types';
+import { useTasks } from '../tasks';
+import {
+  JobProgressCard,
+  PageSkeleton,
+  ProgressBar,
+  ProgressStats,
+  Spinner,
+  jobFraction,
+} from '../components/Loaders';
 
 interface Props {
   overview: OverviewResponse | null;
@@ -50,6 +60,9 @@ const EMPTY_ENTRY: NetBootEntry = {
   inject_winpe_script: true,
   custom_script: '',
   san_url: '',
+  smb_share: '',
+  smb_user: '',
+  smb_password: '',
 };
 
 export default function NetBootPage({ onRefresh, notify }: Props) {
@@ -60,14 +73,19 @@ export default function NetBootPage({ onRefresh, notify }: Props) {
   const [menuPreview, setMenuPreview] = useState('');
   const [previewLabel, setPreviewLabel] = useState('Master iPXE Menu (/netboot/boot.ipxe)');
 
-  // Loading states
-  const [downloading, setDownloading] = useState<string | null>(null);
+  // Loading states: long operations run as server-side jobs with live progress over WebSocket
+  const { jobs, upsertJob, cancelJob, startUpload } = useTasks();
+  const [downloadJobs, setDownloadJobs] = useState<Record<string, string>>({}); // filename -> job id
   const [inspectingIso, setInspectingIso] = useState<string | null>(null);
   const [inspection, setInspection] = useState<{ path: string; res: IsoInspectionResult } | null>(
     null
   );
-  const [importing, setImporting] = useState(false);
+  const [importJobId, setImportJobId] = useState<string | null>(null);
+  const [startingImport, setStartingImport] = useState(false);
   const [extractFull, setExtractFull] = useState(false);
+  const handledJobs = useRef<Set<string>>(new Set());
+  const importJob = importJobId ? jobs.find((j) => j.id === importJobId) : undefined;
+  const importing = startingImport || importJob?.state === 'running';
 
   // Entry editor
   const [editing, setEditing] = useState<NetBootEntry | null>(null);
@@ -106,30 +124,63 @@ export default function NetBootPage({ onRefresh, notify }: Props) {
     load();
   }, [load]);
 
+  // React once to each tracked job finishing (ISO import / bootloader download).
+  useEffect(() => {
+    const tracked = new Set<string>([
+      ...(importJobId ? [importJobId] : []),
+      ...Object.values(downloadJobs),
+    ]);
+    for (const job of jobs) {
+      if (!tracked.has(job.id) || job.state === 'running' || handledJobs.current.has(job.id)) continue;
+      handledJobs.current.add(job.id);
+      if (job.state === 'done') {
+        if (job.kind === 'iso_import') {
+          notify('ok', `${job.title.replace(/^Import /, '')} imported into the NetBoot menu`);
+          setInspection(null);
+        } else {
+          notify('ok', `${job.title} finished`);
+        }
+        load();
+      } else if (job.state === 'error') {
+        notify('err', job.error || `${job.title} failed`);
+      } else if (job.state === 'cancelled') {
+        notify('err', `${job.title} cancelled`);
+      }
+      if (job.kind === 'bootloader_download') {
+        setDownloadJobs((m) => {
+          const next = { ...m };
+          for (const [f, id] of Object.entries(next)) if (id === job.id) delete next[f];
+          return next;
+        });
+      }
+    }
+  }, [jobs, importJobId, downloadJobs, notify, load]);
+
   const downloadAsset = async (filename: string) => {
-    setDownloading(filename);
     try {
-      await apiFetch(`/api/netboot/bootloaders/${encodeURIComponent(filename)}/download`, {
-        method: 'POST',
-      });
-      notify('ok', `Downloaded ${filename}`);
-      load();
+      const res = await apiFetch<{ job: JobSnapshot }>(
+        `/api/netboot/bootloaders/${encodeURIComponent(filename)}/download`,
+        { method: 'POST' }
+      );
+      upsertJob(res.job);
+      setDownloadJobs((m) => ({ ...m, [filename]: res.job.id }));
     } catch (e) {
       notify('err', (e as Error).message);
-    } finally {
-      setDownloading(null);
     }
   };
 
   const uploadBootloaderFile = async (files: FileList) => {
+    const arr = Array.from(files);
+    if (arr.length === 0) return;
     const fd = new FormData();
-    Array.from(files).forEach((f) => fd.append('file', f, f.name));
+    arr.forEach((f) => fd.append('file', f, f.name));
+    const label = arr.length === 1 ? `Upload ${arr[0].name}` : `Upload ${arr.length} bootloaders`;
     try {
-      await apiFetch('/api/netboot/bootloaders/upload', { method: 'POST', body: fd });
+      await startUpload(label, '/api/netboot/bootloaders/upload', fd);
       notify('ok', 'Uploaded bootloader binary');
       load();
     } catch (e) {
-      notify('err', (e as Error).message);
+      if ((e as Error).name !== 'AbortError') notify('err', (e as Error).message);
     }
   };
 
@@ -151,22 +202,21 @@ export default function NetBootPage({ onRefresh, notify }: Props) {
 
   const importIso = async () => {
     if (!inspection) return;
-    setImporting(true);
+    setStartingImport(true);
     try {
-      await apiFetch('/api/netboot/iso/import', {
+      const res = await apiFetch<{ job: JobSnapshot }>('/api/netboot/iso/import', {
         method: 'POST',
         body: JSON.stringify({
           iso_path: inspection.path,
           extract_full_tree: extractFull,
         }),
       });
-      notify('ok', `Imported ${inspection.res.filename} into NetBoot menu!`);
-      setInspection(null);
-      load();
+      upsertJob(res.job);
+      setImportJobId(res.job.id);
     } catch (e) {
       notify('err', (e as Error).message);
     } finally {
-      setImporting(false);
+      setStartingImport(false);
     }
   };
 
@@ -285,7 +335,7 @@ export default function NetBootPage({ onRefresh, notify }: Props) {
     }
   };
 
-  if (!cfg) return <div className="text-slate-400 text-sm">Loading NetBoot Studio...</div>;
+  if (!cfg) return <PageSkeleton title="Loading NetBoot Studio..." />;
 
   return (
     <div className="space-y-6">
@@ -344,25 +394,12 @@ export default function NetBootPage({ onRefresh, notify }: Props) {
                 <div className="text-[10px] font-mono text-cyan-400 mt-0.5">{b.arch}</div>
                 <p className="text-[11px] text-slate-400 mt-1.5 leading-snug">{b.description}</p>
               </div>
-              <div className="space-y-1.5">
-                {b.installed && b.size_bytes != null && (
-                  <div className="text-[10px] font-mono text-emerald-400/90">
-                    Ready · {formatBytes(b.size_bytes)}
-                  </div>
-                )}
-                <button
-                  disabled={downloading === b.filename}
-                  onClick={() => downloadAsset(b.filename)}
-                  className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-[11px] font-medium bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/30 cursor-pointer disabled:opacity-50"
-                >
-                  <Download className="w-3 h-3" />
-                  {downloading === b.filename
-                    ? 'Fetching...'
-                    : b.installed
-                    ? 'Re-fetch'
-                    : 'Fetch Official'}
-                </button>
-              </div>
+              <BootloaderAction
+                asset={b}
+                job={downloadJobs[b.filename] ? jobs.find((j) => j.id === downloadJobs[b.filename]) : undefined}
+                pending={!!downloadJobs[b.filename]}
+                onFetch={() => downloadAsset(b.filename)}
+              />
             </div>
           ))}
         </div>
@@ -402,14 +439,28 @@ export default function NetBootPage({ onRefresh, notify }: Props) {
                   </div>
                 </div>
                 <button
-                  disabled={inspectingIso === iso.path}
+                  disabled={inspectingIso !== null || importing}
                   onClick={() => inspectIso(iso.path)}
-                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 border border-cyan-500/30 shrink-0 cursor-pointer"
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 border border-cyan-500/30 shrink-0 cursor-pointer disabled:opacity-60 disabled:cursor-wait"
                 >
+                  {inspectingIso === iso.path && <Spinner className="w-3.5 h-3.5" />}
                   {inspectingIso === iso.path ? 'Scanning...' : 'Inspect'}
                 </button>
               </div>
             ))}
+          </div>
+        )}
+
+        {inspectingIso && (
+          <div className="nb-fade-up p-4 rounded-xl bg-[#070b14] border border-cyan-500/30 space-y-2.5 text-xs">
+            <div className="flex items-center gap-2 text-cyan-200">
+              <Spinner className="w-4 h-4" />
+              <span>
+                Scanning <span className="font-mono text-white">{inspectingIso}</span> — reading the
+                UDF / ISO9660 directory tree and locating boot files...
+              </span>
+            </div>
+            <ProgressBar label="Scanning ISO" />
           </div>
         )}
 
@@ -446,6 +497,7 @@ export default function NetBootPage({ onRefresh, notify }: Props) {
                 <input
                   type="checkbox"
                   checked={extractFull}
+                  disabled={importing}
                   onChange={(e) => setExtractFull(e.target.checked)}
                 />
                 Extract entire ISO tree (recommended for Windows Setup & Fedora/Arch HTTP repos)
@@ -453,12 +505,21 @@ export default function NetBootPage({ onRefresh, notify }: Props) {
               <button
                 disabled={importing}
                 onClick={importIso}
-                className="px-4 py-2 rounded-lg font-semibold bg-emerald-500 hover:bg-emerald-400 text-slate-950 cursor-pointer disabled:opacity-50"
+                className="flex items-center gap-2 px-4 py-2 rounded-lg font-semibold bg-emerald-500 hover:bg-emerald-400 text-slate-950 cursor-pointer disabled:opacity-60 disabled:cursor-wait"
               >
+                {importing && <Spinner className="w-4 h-4" />}
                 {importing ? 'Extracting & Creating Profile...' : 'Import to NetBoot Menu'}
               </button>
             </div>
+            {importJob && importJob.state === 'running' && (
+              <JobProgressCard job={importJob} onCancel={cancelJob} />
+            )}
           </div>
+        )}
+
+        {/* Keep a failed/cancelled import visible after the inspection panel closes. */}
+        {!inspection && importJob && importJob.state !== 'running' && importJob.state !== 'done' && (
+          <JobProgressCard job={importJob} onDismiss={() => setImportJobId(null)} />
         )}
       </div>
 
@@ -705,6 +766,37 @@ export default function NetBootPage({ onRefresh, notify }: Props) {
                           className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-2.5 py-2 text-white"
                         />
                       </label>
+                      <label className="sm:col-span-2 space-y-1">
+                        <span className="text-slate-400">
+                          SMB Install Share (UNC) — recommended: stock WinPE cannot mount HTTP/WebDAV
+                        </span>
+                        <input
+                          value={editing.smb_share ?? ''}
+                          onChange={(e) => setEditing({ ...editing, smb_share: e.target.value })}
+                          placeholder="\\192.168.1.10\win10  (share of the extracted ISO folder)"
+                          className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-2.5 py-2 text-white"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-slate-400">SMB User (optional)</span>
+                        <input
+                          value={editing.smb_user ?? ''}
+                          onChange={(e) => setEditing({ ...editing, smb_user: e.target.value })}
+                          placeholder="SERVER\installer"
+                          className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-2.5 py-2 text-white"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-slate-400">
+                          SMB Password (served in startnet.cmd — use a read-only account)
+                        </span>
+                        <input
+                          type="password"
+                          value={editing.smb_password ?? ''}
+                          onChange={(e) => setEditing({ ...editing, smb_password: e.target.value })}
+                          className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-2.5 py-2 text-white"
+                        />
+                      </label>
                       <label className="sm:col-span-2 flex items-center gap-2 font-sans text-slate-300">
                         <input
                           type="checkbox"
@@ -915,6 +1007,44 @@ export default function NetBootPage({ onRefresh, notify }: Props) {
           Enable Native UEFI HTTP Boot (skip TFTP completely on modern UEFI firmware!)
         </label>
       </div>
+    </div>
+  );
+}
+
+/** Bootloader card footer: live download progress while a fetch job runs, otherwise status + button. */
+function BootloaderAction({
+  asset,
+  job,
+  pending,
+  onFetch,
+}: {
+  asset: BootloaderAssetInfo;
+  job: JobSnapshot | undefined;
+  pending: boolean;
+  onFetch: () => void;
+}) {
+  const busy = pending && (!job || job.state === 'running');
+  return (
+    <div className="space-y-1.5">
+      {busy ? (
+        <div className="space-y-1">
+          <ProgressBar value={job ? jobFraction(job) : null} size="sm" label={`Downloading ${asset.filename}`} />
+          {job && <ProgressStats done={job.done_bytes} total={job.total_bytes} rate={job.rate_bps} />}
+        </div>
+      ) : (
+        asset.installed &&
+        asset.size_bytes != null && (
+          <div className="text-[10px] font-mono text-emerald-400/90">Ready · {formatBytes(asset.size_bytes)}</div>
+        )
+      )}
+      <button
+        disabled={busy}
+        onClick={onFetch}
+        className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-[11px] font-medium bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/30 cursor-pointer disabled:opacity-60 disabled:cursor-wait"
+      >
+        {busy ? <Spinner className="w-3 h-3" /> : <Download className="w-3 h-3" />}
+        {busy ? 'Downloading...' : asset.installed ? 'Re-fetch' : 'Fetch Official'}
+      </button>
     </div>
   );
 }

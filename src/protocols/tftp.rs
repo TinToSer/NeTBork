@@ -1,9 +1,9 @@
 use crate::config::AppConfig;
 use crate::net_utils::{bind_udp_socket, safe_join};
-use crate::state::{ActiveTransfer, AppState};
+use crate::state::AppState;
 use crate::supervisor::ServiceKind;
 use anyhow::{Context, Result};
-use chrono::Utc;
+use bytes::Bytes;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,6 @@ use tokio::fs::OpenOptions;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
-use uuid::Uuid;
 
 const OP_RRQ: u16 = 1;
 const OP_WRQ: u16 = 2;
@@ -123,6 +122,70 @@ fn resolve_tftp_read_path(cfg: &AppConfig, req_name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Where RRQ data blocks come from: a shared cached buffer (hot boot files) or the file on disk.
+enum BlockSource {
+    Memory(Bytes),
+    Disk(tokio::fs::File),
+}
+
+impl BlockSource {
+    async fn len(&self) -> std::io::Result<u64> {
+        match self {
+            BlockSource::Memory(b) => Ok(b.len() as u64),
+            BlockSource::Disk(f) => Ok(f.metadata().await?.len()),
+        }
+    }
+
+    /// Fills `out` with `count` ready-to-send DATA packets starting at 0-based block `start_idx`.
+    async fn fill_window(
+        &mut self,
+        start_idx: u64,
+        count: usize,
+        blksize: usize,
+        out: &mut Vec<(u16, Vec<u8>)>,
+    ) -> std::io::Result<()> {
+        out.clear();
+        match self {
+            BlockSource::Memory(data) => {
+                let len = data.len() as u64;
+                for i in 0..count {
+                    let idx = start_idx + i as u64;
+                    let wire_blk = ((idx + 1) & 0xFFFF) as u16;
+                    let start = (idx * blksize as u64).min(len) as usize;
+                    let end = (start + blksize).min(data.len());
+                    let mut pkt = Vec::with_capacity(4 + (end - start));
+                    pkt.extend_from_slice(&OP_DATA.to_be_bytes());
+                    pkt.extend_from_slice(&wire_blk.to_be_bytes());
+                    pkt.extend_from_slice(&data[start..end]);
+                    out.push((wire_blk, pkt));
+                }
+            }
+            BlockSource::Disk(file) => {
+                // One seek per window, then sequential reads.
+                file.seek(std::io::SeekFrom::Start(start_idx * blksize as u64)).await?;
+                for i in 0..count {
+                    let idx = start_idx + i as u64;
+                    let wire_blk = ((idx + 1) & 0xFFFF) as u16;
+                    let mut pkt = vec![0u8; 4 + blksize];
+                    pkt[0..2].copy_from_slice(&OP_DATA.to_be_bytes());
+                    pkt[2..4].copy_from_slice(&wire_blk.to_be_bytes());
+                    let mut read_total = 0usize;
+                    while read_total < blksize {
+                        let n = file.read(&mut pkt[4 + read_total..]).await?;
+                        if n == 0 {
+                            break;
+                        }
+                        read_total += n;
+                    }
+                    pkt.truncate(4 + read_total);
+                    out.push((wire_blk, pkt));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 async fn send_error(sock: &UdpSocket, peer: SocketAddr, code: u16, msg: &str) {
     let mut pkt = Vec::with_capacity(5 + msg.len());
     pkt.extend_from_slice(&OP_ERROR.to_be_bytes());
@@ -138,9 +201,15 @@ async fn handle_tftp_request(state: Arc<AppState>, peer: SocketAddr, packet: &[u
     };
 
     let cfg = state.config.read().await.clone();
-    // Bind ephemeral UDP TID socket per RFC 1350
-    let bind_ip = if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-    let sock = UdpSocket::bind(bind_ip).await?;
+    // Bind ephemeral UDP TID socket per RFC 1350. When the server is pinned to a specific
+    // interface, reply from that same IP: many PXE ROMs drop DATA packets whose source IP
+    // differs from the address they sent the RRQ to (common on multi-homed hosts).
+    let bind_addr: SocketAddr = match cfg.tftp.bind_ip.parse::<std::net::IpAddr>() {
+        Ok(ip) if !ip.is_unspecified() && ip.is_ipv4() == peer.is_ipv4() => SocketAddr::new(ip, 0),
+        _ if peer.is_ipv4() => "0.0.0.0:0".parse().unwrap(),
+        _ => "[::]:0".parse().unwrap(),
+    };
+    let sock = UdpSocket::bind(bind_addr).await?;
 
     let mut blksize: usize = 512;
     let mut timeout_secs: u64 = cfg.tftp.timeout_secs.max(1) as u64;
@@ -179,8 +248,17 @@ async fn handle_tftp_request(state: Arc<AppState>, peer: SocketAddr, packet: &[u
             return Ok(());
         };
 
-        let mut file = tokio::fs::File::open(&path).await?;
-        let file_size = file.metadata().await?.len();
+        // Hot boot files (iPXE, wimboot, ...) come from the shared in-memory cache so a storm of
+        // PXE clients costs one disk read; large files fall back to windowed disk reads.
+        let mut source = match state.file_cache.get_or_load(&path).await {
+            Ok(Some(bytes)) => BlockSource::Memory(bytes),
+            Ok(None) => BlockSource::Disk(tokio::fs::File::open(&path).await?),
+            Err(e) => {
+                send_error(&sock, peer, 2, "Access violation").await;
+                return Err(e.into());
+            }
+        };
+        let file_size = source.len().await?;
 
         if opts.contains_key("tsize") {
             ack_opts.push(("tsize".to_string(), file_size.to_string()));
@@ -220,48 +298,25 @@ async fn handle_tftp_request(state: Arc<AppState>, peer: SocketAddr, packet: &[u
             }
         }
 
-        let tid = Uuid::new_v4().to_string();
-        state
-            .register_transfer(ActiveTransfer {
-                id: tid.clone(),
-                protocol: "TFTP".to_string(),
-                client: peer.ip().to_string(),
-                direction: "download".to_string(),
-                filename: filename.clone(),
-                bytes_transferred: 0,
-                total_bytes: Some(file_size),
-                started_at: Utc::now(),
-            })
-            .await;
+        let guard = state.begin_transfer(
+            "TFTP",
+            peer.ip().to_string(),
+            "download",
+            filename.clone(),
+            Some(file_size),
+        );
 
         let total_blocks = (file_size / blksize as u64) + 1; // Always terminates with < blksize packet
         let mut next_block_idx: u64 = 0; // 0-based index; wire block num = ((idx + 1) & 0xFFFF) as u16
         let mut ack_buf = [0u8; 512];
         let mut bytes_sent_total = 0u64;
+        let mut window_packets: Vec<(u16, Vec<u8>)> = Vec::with_capacity(windowsize);
 
         'transfer: while next_block_idx < total_blocks {
             let win_count = (windowsize as u64).min(total_blocks - next_block_idx) as usize;
-            let mut window_packets: Vec<(u16, Vec<u8>)> = Vec::with_capacity(win_count);
-
-            file.seek(std::io::SeekFrom::Start(next_block_idx * blksize as u64)).await?;
-            for i in 0..win_count {
-                let idx = next_block_idx + i as u64;
-                let wire_blk = ((idx + 1) & 0xFFFF) as u16;
-                let mut pkt = vec![0u8; 4 + blksize];
-                pkt[0..2].copy_from_slice(&OP_DATA.to_be_bytes());
-                pkt[2..4].copy_from_slice(&wire_blk.to_be_bytes());
-
-                let mut read_total = 0usize;
-                while read_total < blksize {
-                    let n = file.read(&mut pkt[4 + read_total..]).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    read_total += n;
-                }
-                pkt.truncate(4 + read_total);
-                window_packets.push((wire_blk, pkt));
-            }
+            source
+                .fill_window(next_block_idx, win_count, blksize, &mut window_packets)
+                .await?;
 
             let last_wire_blk = window_packets.last().unwrap().0;
             let mut acked = false;
@@ -288,6 +343,7 @@ async fn handle_tftp_request(state: Arc<AppState>, peer: SocketAddr, packet: &[u
                                     let chunk_bytes: u64 = window_packets.iter().map(|(_, p)| (p.len() - 4) as u64).sum();
                                     bytes_sent_total += chunk_bytes;
                                     state.counters.bytes_tx.fetch_add(chunk_bytes, Ordering::Relaxed);
+                                    guard.set(bytes_sent_total);
                                     next_block_idx += win_count as u64;
                                     acked = true;
                                     break;
@@ -296,6 +352,7 @@ async fn handle_tftp_request(state: Arc<AppState>, peer: SocketAddr, packet: &[u
                                     let chunk_bytes: u64 = window_packets[..advance].iter().map(|(_, p)| (p.len() - 4) as u64).sum();
                                     bytes_sent_total += chunk_bytes;
                                     state.counters.bytes_tx.fetch_add(chunk_bytes, Ordering::Relaxed);
+                                    guard.set(bytes_sent_total);
                                     next_block_idx += advance as u64;
                                     acked = true;
                                     break;
@@ -314,7 +371,7 @@ async fn handle_tftp_request(state: Arc<AppState>, peer: SocketAddr, packet: &[u
             }
         }
 
-        state.finish_transfer(&tid).await;
+        drop(guard);
         state
             .emit_event(
                 "tftp",

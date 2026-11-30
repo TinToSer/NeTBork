@@ -24,6 +24,9 @@ pub const DHCP_NAK: u8 = 6;
 pub const DHCP_RELEASE: u8 = 7;
 pub const DHCP_INFORM: u8 = 8;
 
+/// How long an OFFERed address stays reserved for the client before it must REQUEST it.
+pub const OFFER_HOLD_SECS: i64 = 60;
+
 #[inline(always)]
 fn unix_now_secs() -> i64 {
     SystemTime::now()
@@ -458,6 +461,38 @@ impl DhcpLeaseStore {
         });
         drop(guard);
         self.mark_dirty();
+    }
+
+    /// Tentatively reserves an offered IP for `hold_secs` (RFC 2131 §4.3.1 recommends remembering
+    /// offers). During a PXE boot storm this keeps DISCOVER retransmits on the same IP and stops
+    /// the rotating allocator from offering one address to two clients that REQUEST concurrently.
+    /// Never shortens an existing, longer-lived lease for the same MAC.
+    #[inline]
+    pub fn hold_offer(&self, mac: [u8; 6], ip: Ipv4Addr, now_secs: i64, hold_secs: i64) {
+        let ip_u = u32::from(ip);
+        let mut guard = self.table.write().unwrap();
+        if let Some(existing) = guard.by_mac.get(&mac) {
+            if existing.ip_u32 == ip_u && existing.expires_epoch >= now_secs + hold_secs {
+                return;
+            }
+        }
+        let hostname = guard
+            .by_mac
+            .get(&mac)
+            .filter(|l| l.ip_u32 == ip_u)
+            .map(|l| l.hostname.clone())
+            .unwrap_or_default();
+        guard.insert_record(FastLease {
+            mac,
+            ip_u32: ip_u,
+            hostname,
+            expires_epoch: now_secs + hold_secs,
+            is_static: false,
+            vendor_class: None,
+            client_arch_code: None,
+            last_seen_epoch: now_secs,
+        });
+        // Offer holds are transient: intentionally not marked dirty / persisted to disk.
     }
 
     pub async fn remove_mac(&self, mac: &str) -> bool {
@@ -1041,9 +1076,12 @@ pub fn process_dhcp_wire(
     let now_secs = unix_now_secs();
     match req.msg_type {
         DHCP_DISCOVER => {
-            let (yiaddr, _) = state
+            let (yiaddr, is_static) = state
                 .leases
                 .allocate_ip_fast(req.mac, req.requested_ip, &snap, now_secs)?;
+            if !is_static {
+                state.leases.hold_offer(req.mac, yiaddr, now_secs, OFFER_HOLD_SECS);
+            }
 
             let is_pxe = snap.pxe_enabled && req.is_pxe_client();
             let (bootfile_opt, siaddr, vendor_override) = if is_pxe {

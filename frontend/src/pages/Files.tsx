@@ -14,6 +14,8 @@ import {
 } from 'lucide-react';
 import { apiFetch, formatBytes } from '../api/client';
 import VirtualTable from '../components/VirtualTable';
+import { ProgressBar, ProgressStats, Spinner } from '../components/Loaders';
+import { useTasks } from '../tasks';
 import type { AppConfig, FileEntryDto, OverviewResponse } from '../types';
 
 interface Props {
@@ -27,8 +29,11 @@ export default function FilesPage({ overview, onRefresh, notify }: Props) {
   const [cwd, setCwd] = useState('');
   const [items, setItems] = useState<FileEntryDto[]>([]);
   const [rootDir, setRootDir] = useState('');
-  const [uploading, setUploading] = useState(false);
+  const { uploads, startUpload } = useTasks();
+  const [myUploads, setMyUploads] = useState<string[]>([]); // labels started from this page
   const [dragging, setDragging] = useState(false);
+  const activeUploads = uploads.filter((u) => u.state === 'running' && myUploads.includes(u.label));
+  const uploading = activeUploads.length > 0;
   const [newFolderName, setNewFolderName] = useState('');
   const [showNewFolder, setShowNewFolder] = useState(false);
   const [config, setConfig] = useState<AppConfig | null>(null);
@@ -67,20 +72,21 @@ export default function FilesPage({ overview, onRefresh, notify }: Props) {
   const uploadFileList = async (files: FileList | File[]) => {
     const arr = Array.from(files);
     if (arr.length === 0) return;
-    setUploading(true);
+    const label =
+      arr.length === 1
+        ? `Upload ${arr[0].name}`
+        : `Upload ${arr.length} files (${formatBytes(arr.reduce((a, f) => a + f.size, 0))})`;
+    setMyUploads((l) => [...l, label]);
     try {
       const fd = new FormData();
       arr.forEach((f) => fd.append('files', f, f.name));
-      await apiFetch(`/api/files/upload?scope=${scope}&path=${encodeURIComponent(cwd)}`, {
-        method: 'POST',
-        body: fd,
-      });
+      await startUpload(label, `/api/files/upload?scope=${scope}&path=${encodeURIComponent(cwd)}`, fd);
       notify('ok', `Uploaded ${arr.length} file(s)`);
       loadFiles();
     } catch (e) {
-      notify('err', (e as Error).message);
+      if ((e as Error).name !== 'AbortError') notify('err', (e as Error).message);
     } finally {
-      setUploading(false);
+      setMyUploads((l) => l.filter((x) => x !== label));
     }
   };
 
@@ -228,7 +234,8 @@ export default function FilesPage({ overview, onRefresh, notify }: Props) {
               disabled={uploading}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-cyan-500 hover:bg-cyan-400 text-slate-950 cursor-pointer disabled:opacity-50"
             >
-              <Upload className="w-3.5 h-3.5" /> {uploading ? 'Uploading...' : 'Upload Files'}
+              {uploading ? <Spinner className="w-3.5 h-3.5" /> : <Upload className="w-3.5 h-3.5" />}{' '}
+              {uploading ? 'Uploading...' : 'Upload Files'}
             </button>
             <button
               onClick={() => setShowNewFolder((v) => !v)}
@@ -289,6 +296,37 @@ export default function FilesPage({ overview, onRefresh, notify }: Props) {
             </button>
           </div>
         )}
+
+        {/* Inline progress for uploads started on this page (also mirrored in the task tray) */}
+        {activeUploads.map((u) => (
+          <div
+            key={u.id}
+            className="nb-fade-up mb-3 p-3 rounded-xl bg-violet-950/20 border border-violet-500/30 space-y-1.5"
+          >
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="flex items-center gap-2 text-violet-200 font-medium truncate">
+                <Spinner className="w-3.5 h-3.5" /> {u.label}
+              </span>
+              <span className="flex items-center gap-2 shrink-0">
+                {u.total > 0 && (
+                  <span className="font-mono tabular-nums text-violet-200">
+                    {Math.floor((u.loaded / u.total) * 100)}%
+                  </span>
+                )}
+                {u.cancel && (
+                  <button
+                    onClick={u.cancel}
+                    className="text-[11px] px-2 py-0.5 rounded-md bg-rose-500/15 text-rose-300 border border-rose-500/30 hover:bg-rose-500/25 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                )}
+              </span>
+            </div>
+            <ProgressBar value={u.total > 0 ? u.loaded / u.total : null} tone="violet" label={u.label} />
+            <ProgressStats done={u.loaded} total={u.total} rate={u.rate_bps} />
+          </div>
+        ))}
 
         {/* Virtualized File Table (handles 10,000+ files smoothly) */}
         <VirtualTable

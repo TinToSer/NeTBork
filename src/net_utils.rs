@@ -184,3 +184,36 @@ pub fn bind_udp_socket(bind_addr: std::net::SocketAddr, broadcast: bool) -> Resu
     let std_sock: std::net::UdpSocket = sock.into();
     Ok(tokio::net::UdpSocket::from_std(std_sock)?)
 }
+
+/// Raises the soft open-file limit to the hard limit on Unix. Each concurrent HTTP client, TFTP
+/// transfer (one UDP socket each) and open file costs a descriptor; the common 1024 soft default
+/// can run out with a few hundred PXE clients booting at once.
+#[cfg(unix)]
+pub fn raise_fd_limit() {
+    unsafe {
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 && lim.rlim_cur < lim.rlim_max {
+            let mut target = lim.rlim_max;
+            // macOS rejects RLIM_INFINITY for NOFILE; cap at a sane value.
+            if cfg!(target_os = "macos") {
+                target = target.min(10_240);
+            }
+            if target <= lim.rlim_cur {
+                return;
+            }
+            let wanted = libc::rlimit {
+                rlim_cur: target,
+                rlim_max: lim.rlim_max,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &wanted) == 0 {
+                tracing::debug!("Raised open-file limit {} -> {}", lim.rlim_cur, target);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn raise_fd_limit() {}

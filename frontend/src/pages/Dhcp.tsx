@@ -11,6 +11,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { apiFetch } from '../api/client';
+import { PageSkeleton } from '../components/Loaders';
 import VirtualTable from '../components/VirtualTable';
 import type { DhcpConfig, DhcpLease, DhcpReservation, OverviewResponse } from '../types';
 
@@ -128,7 +129,7 @@ export default function DhcpPage({ overview, onRefresh, notify }: Props) {
     }
   };
 
-  if (!cfg) return <div className="text-slate-400 text-sm">Loading DHCP configuration...</div>;
+  if (!cfg) return <PageSkeleton title="Loading DHCP configuration..." />;
 
   return (
     <div className="space-y-6">

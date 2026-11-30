@@ -11,6 +11,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { apiFetch } from '../api/client';
+import { PageSkeleton } from '../components/Loaders';
 import VirtualTable from '../components/VirtualTable';
 import type { DnsConfig, DnsQueryLogEntry, DnsRecordConfig, OverviewResponse } from '../types';
 
@@ -167,7 +168,7 @@ export default function DnsPage({ liveLogs, overview, onRefresh, notify }: Props
     .filter((v, i, arr) => arr.findIndex((x) => x.id === v.id) === i)
     .slice(0, 400);
 
-  if (!cfg) return <div className="text-slate-400 text-sm">Loading DNS configuration...</div>;
+  if (!cfg) return <PageSkeleton title="Loading DNS configuration..." />;
 
   return (
     <div className="space-y-6">

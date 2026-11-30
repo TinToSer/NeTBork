@@ -9,7 +9,7 @@ use netbork::protocols::dns::{
 };
 use netbork::protocols::ftp::run_ftp_server;
 use netbork::protocols::http_files::run_http_server;
-use netbork::protocols::iso_reader::IsoArchive;
+use netbork::protocols::iso_reader::{IsoArchive, NoProgress};
 use netbork::protocols::netboot::{
     generate_entry_script, generate_ipxe_menu, generate_winpe_virtual_file, import_iso_image,
 };
@@ -659,7 +659,7 @@ fn test_netboot_scripts_mac_pinning_and_pure_rust_iso9660_importer() {
     assert_eq!(insp.detected_boot_files.kernel.as_deref(), Some("CASPER/VMLINUZ"));
     assert_eq!(insp.detected_boot_files.initrd.as_deref(), Some("CASPER/INITRD"));
 
-    let imported = import_iso_image(&cfg, &iso_path, "ubuntu-test.iso", None, false).unwrap();
+    let imported = import_iso_image(&cfg, &iso_path, "ubuntu-test.iso", None, false, &NoProgress).unwrap();
     assert_eq!(imported.extracted_files, 2);
     let extracted_kernel = std::fs::read(
         PathBuf::from(&cfg.http_files.root_dir).join(&imported.created_entry.kernel_path),
@@ -727,4 +727,354 @@ fn build_minimal_iso9660(path: &std::path::Path, kernel: &[u8], initrd: &[u8]) {
     img[21 * 2048..21 * 2048 + initrd.len()].copy_from_slice(initrd);
 
     std::fs::write(path, img).unwrap();
+}
+
+// ============================================================================
+// Scale & progress tests: hundreds of concurrent PXE/HTTP clients, DHCP boot
+// storms, and long-running jobs with live progress.
+// ============================================================================
+
+const STORM_CLIENTS: usize = 200;
+
+/// Minimal RFC 1350/2347/7440 TFTP client (blksize + tsize + windowsize) used by the storm test.
+async fn tftp_fetch(server: SocketAddr, name: &str, blksize: usize, window: usize) -> Vec<u8> {
+    use tokio::time::{timeout, Duration};
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut rrq = Vec::new();
+    rrq.extend_from_slice(&1u16.to_be_bytes());
+    rrq.extend_from_slice(
+        format!("{}\0octet\0blksize\0{}\0tsize\00\0windowsize\0{}\0", name, blksize, window).as_bytes(),
+    );
+    sock.send_to(&rrq, server).await.unwrap();
+
+    let mut buf = vec![0u8; 4 + blksize + 64];
+    let (_, tid) = timeout(Duration::from_secs(10), sock.recv_from(&mut buf))
+        .await
+        .expect("no OACK")
+        .unwrap();
+    assert_eq!(u16::from_be_bytes([buf[0], buf[1]]), 6, "expected OACK");
+    sock.send_to(&[0, 4, 0, 0], tid).await.unwrap();
+
+    let mut out = Vec::new();
+    let mut expected: u16 = 1;
+    let mut in_window = 0usize;
+    loop {
+        let (n, src) = timeout(Duration::from_secs(15), sock.recv_from(&mut buf))
+            .await
+            .expect("TFTP transfer stalled")
+            .unwrap();
+        if src != tid {
+            continue;
+        }
+        assert_eq!(u16::from_be_bytes([buf[0], buf[1]]), 3, "expected DATA");
+        let blk = u16::from_be_bytes([buf[2], buf[3]]);
+        if blk != expected {
+            // Duplicate/out-of-order window (server retransmitted): re-ACK the last good block.
+            let last = expected.wrapping_sub(1).to_be_bytes();
+            sock.send_to(&[0, 4, last[0], last[1]], tid).await.unwrap();
+            in_window = 0;
+            continue;
+        }
+        out.extend_from_slice(&buf[4..n]);
+        let is_last = n - 4 < blksize;
+        in_window += 1;
+        if in_window == window || is_last {
+            let b = blk.to_be_bytes();
+            sock.send_to(&[0, 4, b[0], b[1]], tid).await.unwrap();
+            in_window = 0;
+        }
+        expected = expected.wrapping_add(1);
+        if is_last {
+            return out;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_200_concurrent_tftp_and_http_clients_with_live_progress() {
+    netbork::net_utils::raise_fd_limit();
+    let (base, state) = make_test_state("storm");
+    let (tftp_port, http_port, boot_dir, files_root) = {
+        let cfg = state.config.read().await;
+        (
+            cfg.tftp.port,
+            cfg.http_files.port,
+            cfg.bootloaders_dir(),
+            PathBuf::from(&cfg.http_files.root_dir),
+        )
+    };
+
+    // A 512 KiB "ipxe.efi" served over TFTP and a 2 MiB "vmlinuz" over HTTP (> 1 MiB, so tracked).
+    let bootfile: Vec<u8> = (0..512 * 1024u32).map(|i| (i.wrapping_mul(31) % 251) as u8).collect();
+    let kernel: Vec<u8> = (0..2 * 1024 * 1024u32).map(|i| (i.wrapping_mul(17) % 253) as u8).collect();
+    std::fs::create_dir_all(&boot_dir).unwrap();
+    std::fs::write(boot_dir.join("ipxe.efi"), &bootfile).unwrap();
+    std::fs::create_dir_all(files_root.join("images")).unwrap();
+    std::fs::write(files_root.join("images").join("vmlinuz"), &kernel).unwrap();
+
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let st = state.clone();
+    let rx = sd_rx.clone();
+    let tftp_h = tokio::spawn(async move { run_tftp_server(st, rx).await.unwrap() });
+    let st = state.clone();
+    let http_h = tokio::spawn(async move { run_http_server(st, false, sd_rx).await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    // Sample the live transfer registry while the storm runs.
+    let watcher_state = state.clone();
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let watcher = tokio::spawn(async move {
+        let (mut max_seen, mut saw_partial) = (0usize, false);
+        loop {
+            let snap = watcher_state.transfers.snapshot();
+            max_seen = max_seen.max(snap.len());
+            saw_partial |= snap
+                .iter()
+                .any(|t| t.bytes_transferred > 0 && Some(t.bytes_transferred) < t.total_bytes);
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                _ = stop_rx.changed() => break,
+            }
+        }
+        (max_seen, saw_partial)
+    });
+
+    let started = std::time::Instant::now();
+    let tftp_server: SocketAddr = format!("127.0.0.1:{}", tftp_port).parse().unwrap();
+    let tftp_tasks: Vec<_> = (0..STORM_CLIENTS)
+        .map(|_| tokio::spawn(async move { tftp_fetch(tftp_server, "ipxe.efi", 1468, 8).await }))
+        .collect();
+    let client = reqwest::Client::new();
+    let http_tasks: Vec<_> = (0..STORM_CLIENTS)
+        .map(|_| {
+            let c = client.clone();
+            let url = format!("http://127.0.0.1:{}/images/vmlinuz", http_port);
+            tokio::spawn(async move {
+                let resp = c.get(url).send().await.unwrap();
+                assert_eq!(resp.status(), 200);
+                resp.bytes().await.unwrap()
+            })
+        })
+        .collect();
+
+    for t in tftp_tasks {
+        assert!(t.await.unwrap() == bootfile, "TFTP payload corrupted");
+    }
+    for t in http_tasks {
+        assert!(t.await.unwrap().as_ref() == kernel.as_slice(), "HTTP payload corrupted");
+    }
+    let elapsed = started.elapsed();
+    let _ = stop_tx.send(true);
+    let (max_seen, saw_partial) = watcher.await.unwrap();
+
+    println!(
+        "[storm] {} TFTP + {} HTTP clients in {:.2?} | peak live transfers={} | boot cache files={}",
+        STORM_CLIENTS,
+        STORM_CLIENTS,
+        elapsed,
+        max_seen,
+        state.file_cache.len()
+    );
+    assert!(max_seen >= 10, "live transfers were never visible (peak {})", max_seen);
+    assert!(saw_partial, "no in-flight progress was ever reported");
+    // The hot bootloader was read from disk once and then served from the shared cache.
+    assert_eq!(state.file_cache.len(), 1);
+
+    // Every guard is dropped once transfers finish: the registry drains to zero.
+    let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !state.transfers.is_empty() && std::time::Instant::now() < drain_deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(state.transfers.is_empty(), "transfer registry leaked entries");
+
+    let _ = sd_tx.send(true);
+    let _ = tftp_h.await;
+    let _ = http_h.await;
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[tokio::test]
+async fn test_dhcp_boot_storm_offers_unique_and_stable() {
+    let (base, state) = make_test_state("dhcp-storm");
+    {
+        let mut cfg = state.config.write().await;
+        cfg.dhcp.server_ip = "10.20.0.1".into();
+        cfg.dhcp.pool_start = "10.20.0.10".into();
+        cfg.dhcp.pool_end = "10.20.1.250".into();
+        cfg.dhcp.router = "10.20.0.1".into();
+    }
+    state.refresh_dhcp_snapshot().await;
+
+    let macs: Vec<[u8; 6]> = (0..300u32)
+        .map(|i| [0x52, 0x54, 0x00, (i >> 16) as u8, (i >> 8) as u8, i as u8])
+        .collect();
+
+    // 300 machines power on at once: every OFFER must be a distinct address.
+    let mut offered = Vec::new();
+    for mac in &macs {
+        let pkt = build_client_dhcp(DHCP_DISCOVER, *mac, vec![]);
+        let raw = process_dhcp_packet(state.clone(), &pkt, false, false).await.unwrap();
+        let offer = DhcpPacket::parse(&raw).unwrap();
+        assert_eq!(offer.msg_type(), Some(DHCP_OFFER));
+        offered.push(offer.yiaddr);
+    }
+    let unique: std::collections::HashSet<_> = offered.iter().collect();
+    assert_eq!(unique.len(), macs.len(), "duplicate OFFERs during boot storm");
+
+    // PXE ROMs retransmit DISCOVER: the held offer must be stable for each client.
+    for (mac, ip) in macs.iter().zip(&offered) {
+        let pkt = build_client_dhcp(DHCP_DISCOVER, *mac, vec![]);
+        let raw = process_dhcp_packet(state.clone(), &pkt, false, false).await.unwrap();
+        assert_eq!(DhcpPacket::parse(&raw).unwrap().yiaddr, *ip, "DISCOVER retransmit got a different IP");
+    }
+
+    // REQUEST the held address -> ACK with the same IP.
+    for (mac, ip) in macs.iter().zip(&offered) {
+        let pkt = build_client_dhcp(
+            DHCP_REQUEST,
+            *mac,
+            vec![(50, ip.octets().to_vec()), (54, vec![10, 20, 0, 1])],
+        );
+        let raw = process_dhcp_packet(state.clone(), &pkt, false, false).await.unwrap();
+        let ack = DhcpPacket::parse(&raw).unwrap();
+        assert_eq!(ack.msg_type(), Some(DHCP_ACK));
+        assert_eq!(ack.yiaddr, *ip);
+    }
+    assert_eq!(state.leases.active_count().await, macs.len());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+async fn get_json(client: &reqwest::Client, url: &str) -> serde_json::Value {
+    let body = client.get(url).send().await.unwrap().bytes().await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn test_iso_import_runs_as_background_job_with_progress() {
+    let (base, state) = make_test_state("iso-job");
+    let files_root = PathBuf::from(&state.config.read().await.http_files.root_dir);
+    std::fs::create_dir_all(files_root.join("isos")).unwrap();
+    build_minimal_iso9660(&files_root.join("isos").join("live.iso"), b"KERNEL_BYTES_123", b"INITRD_BYTES_4567");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ui = format!("http://{}", listener.local_addr().unwrap());
+    let router = netbork::web::build_web_router(state.clone());
+    let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::new();
+
+    // Unknown bootloader names are rejected before any job is created.
+    let bad = client
+        .post(format!("{}/api/netboot/bootloaders/evil.bin/download", ui))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+
+    // Import returns immediately with a running job...
+    let resp: serde_json::Value = serde_json::from_slice(
+        &client
+            .post(format!("{}/api/netboot/iso/import", ui))
+            .header("content-type", "application/json")
+            .body(serde_json::json!({ "iso_path": "isos/live.iso" }).to_string())
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let job_id = resp["job"]["id"].as_str().unwrap().to_string();
+    assert_eq!(resp["job"]["kind"], "iso_import");
+
+    // ...which completes with full byte-level progress and a NetBoot entry.
+    let mut job = serde_json::Value::Null;
+    for _ in 0..200 {
+        job = get_json(&client, &format!("{}/api/jobs/{}", ui, job_id)).await;
+        if job["state"] != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(job["state"], "done", "job did not finish: {}", job);
+    let expected_bytes = (b"KERNEL_BYTES_123".len() + b"INITRD_BYTES_4567".len()) as u64;
+    assert_eq!(job["total_bytes"].as_u64(), Some(expected_bytes));
+    assert_eq!(job["done_bytes"].as_u64(), Some(expected_bytes));
+    assert_eq!(job["done_items"].as_u64(), Some(2));
+    let entry_id = job["result"]["created_entry"]["id"].as_str().unwrap().to_string();
+    assert!(state.config.read().await.netboot.entries.iter().any(|e| e.id == entry_id));
+
+    let list = get_json(&client, &format!("{}/api/jobs", ui)).await;
+    assert!(list["jobs"].as_array().unwrap().iter().any(|j| j["id"] == job_id.as_str()));
+    srv.abort();
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn test_iso_import_cancellation_cleans_up_partial_extraction() {
+    use netbork::protocols::iso_reader::ProgressSink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Cancels as soon as the first boot file has been extracted.
+    struct CancelAfterFirst(AtomicU64);
+    impl ProgressSink for CancelAfterFirst {
+        fn finish_item(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn is_cancelled(&self) -> bool {
+            self.0.load(Ordering::SeqCst) >= 1
+        }
+    }
+
+    let base = temp_test_dir("iso-cancel");
+    let mut cfg = AppConfig::default_with_ip(Ipv4Addr::new(192, 168, 1, 10));
+    cfg.general.data_dir = base.join("data").to_string_lossy().into_owned();
+    cfg.http_files.root_dir = base.join("files").to_string_lossy().into_owned();
+    cfg.tftp.root_dir = base.join("tftp").to_string_lossy().into_owned();
+    cfg.ftp.root_dir = cfg.http_files.root_dir.clone();
+    cfg.ensure_directories().unwrap();
+    let iso_path = PathBuf::from(&cfg.http_files.root_dir).join("cancel.iso");
+    build_minimal_iso9660(&iso_path, b"K", b"I");
+
+    let sink = CancelAfterFirst(AtomicU64::new(0));
+    let res = import_iso_image(&cfg, &iso_path, "cancel.iso", None, false, &sink);
+    assert!(res.is_err(), "cancelled import must fail");
+    let images = PathBuf::from(&cfg.http_files.root_dir).join("netboot").join("images");
+    let leftovers = std::fs::read_dir(&images).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(leftovers, 0, "partial extraction was not cleaned up");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn test_winpe_startnet_prefers_smb_share_and_escapes_cmd_metacharacters() {
+    let mut cfg = AppConfig::default_with_ip(Ipv4Addr::new(192, 168, 1, 10));
+    let entry = cfg
+        .netboot
+        .entries
+        .iter_mut()
+        .find(|e| e.id == "windows-winpe")
+        .expect("default windows template");
+    entry.name = "Win & Lab (x64) 100%".into();
+    entry.install_share_path = "netboot/images/win10".into();
+
+    // Without an SMB share: WebDAV attempt + accurate guidance (stock WinPE has no curl/PowerShell).
+    let plain = generate_winpe_virtual_file(&cfg, "windows-winpe", "startnet.cmd").unwrap();
+    assert!(plain.contains("wpeinit"));
+    assert!(plain.contains("net use Z: \"http://192.168.1.10:8000/netboot/images/win10\""));
+    assert!(!plain.to_lowercase().contains("curl/powershell"), "misleading advice is back");
+    assert!(plain.contains("Share this folder over SMB: [NetBork shared files]\\netboot\\images\\win10"));
+    assert!(plain.contains("Profile: Win ^& Lab ^(x64^) 100%%"), "cmd metacharacters not escaped");
+    assert!(!plain.contains("Mapping SMB"));
+
+    // With an SMB share + credentials: SMB is mapped first, then setup.exe launched from Z:.
+    let entry = cfg.netboot.entries.iter_mut().find(|e| e.id == "windows-winpe").unwrap();
+    entry.smb_share = "//192.168.1.10/win10".into();
+    entry.smb_user = "LAB\\installer".into();
+    entry.smb_password = "p%ss\"word".into();
+    let smb = generate_winpe_virtual_file(&cfg, "windows-winpe", "startnet.cmd").unwrap();
+    let smb_at = smb.find("net use Z: \"\\\\192.168.1.10\\win10\" \"p%%ssword\" /user:\"LAB\\installer\"").expect("SMB net use line");
+    let dav_at = smb.find("Trying NetBork WebDAV").unwrap();
+    assert!(smb_at < dav_at, "SMB must be attempted before WebDAV");
+    assert!(smb.contains("Z:\\sources\\setup.exe"));
+    assert!(smb.contains("\r\n"), "WinPE scripts must use CRLF line endings");
 }
