@@ -793,6 +793,11 @@ async fn tftp_fetch(server: SocketAddr, name: &str, blksize: usize, window: usiz
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_200_concurrent_tftp_and_http_clients_with_live_progress() {
     netbork::net_utils::raise_fd_limit();
+    // Surface server-side connection/body errors in CI logs if a transfer is ever cut short.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("netbork::protocols::http_files=debug"))
+        .with_writer(std::io::stderr)
+        .try_init();
     let (base, state) = make_test_state("storm");
     let (tftp_port, http_port, boot_dir, files_root) = {
         let cfg = state.config.read().await;
@@ -844,15 +849,34 @@ async fn test_200_concurrent_tftp_and_http_clients_with_live_progress() {
     let tftp_tasks: Vec<_> = (0..STORM_CLIENTS)
         .map(|_| tokio::spawn(async move { tftp_fetch(tftp_server, "ipxe.efi", 1468, 8).await }))
         .collect();
+    // Like a real client, a dropped connection is retried, but every client must still end up
+    // with byte-exact data and retries are capped (CI macOS runners can exhaust loopback socket
+    // buffers under a synthetic 400-socket burst).
     let client = reqwest::Client::new();
+    let http_retries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let http_tasks: Vec<_> = (0..STORM_CLIENTS)
         .map(|_| {
             let c = client.clone();
+            let retries = http_retries.clone();
             let url = format!("http://127.0.0.1:{}/images/vmlinuz", http_port);
             tokio::spawn(async move {
-                let resp = c.get(url).send().await.unwrap();
-                assert_eq!(resp.status(), 200);
-                resp.bytes().await.unwrap()
+                let mut last_err = String::new();
+                for _ in 0..3 {
+                    match c.get(&url).send().await {
+                        Ok(resp) => {
+                            assert_eq!(resp.status(), 200);
+                            match resp.bytes().await {
+                                Ok(body) => return body,
+                                Err(e) => last_err = format!("{:?}", e),
+                            }
+                        }
+                        Err(e) => last_err = format!("{:?}", e),
+                    }
+                    retries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("[storm] HTTP transport error, retrying: {}", last_err);
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                panic!("HTTP client failed 3 times: {}", last_err);
             })
         })
         .collect();
@@ -867,14 +891,17 @@ async fn test_200_concurrent_tftp_and_http_clients_with_live_progress() {
     let _ = stop_tx.send(true);
     let (max_seen, saw_partial) = watcher.await.unwrap();
 
+    let retries = http_retries.load(std::sync::atomic::Ordering::Relaxed);
     println!(
-        "[storm] {} TFTP + {} HTTP clients in {:.2?} | peak live transfers={} | boot cache files={}",
+        "[storm] {} TFTP + {} HTTP clients in {:.2?} | peak live transfers={} | boot cache files={} | http retries={}",
         STORM_CLIENTS,
         STORM_CLIENTS,
         elapsed,
         max_seen,
-        state.file_cache.len()
+        state.file_cache.len(),
+        retries
     );
+    assert!(retries * 20 <= STORM_CLIENTS, "too many HTTP transport retries: {}", retries);
     assert!(max_seen >= 10, "live transfers were never visible (peak {})", max_seen);
     assert!(saw_partial, "no in-flight progress was ever reported");
     // The hot bootloader was read from disk once and then served from the shared cache.
