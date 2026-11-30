@@ -1105,3 +1105,150 @@ fn test_winpe_startnet_prefers_smb_share_and_escapes_cmd_metacharacters() {
     assert!(smb.contains("Z:\\sources\\setup.exe"));
     assert!(smb.contains("\r\n"), "WinPE scripts must use CRLF line endings");
 }
+
+// ============================================================================
+// Multi-adapter hosts (VMware VMnets, Hyper-V switches, WSL...): replies must leave the adapter the
+// client is on and point it at an address it can actually reach.
+// ============================================================================
+
+#[test]
+fn test_plan_listeners_one_socket_per_adapter_where_it_matters() {
+    use netbork::protocols::dhcp::{plan_listeners, ListenPlan};
+    let ip = |a, b, c, d| Ipv4Addr::new(a, b, c, d);
+    let mask24 = ip(255, 255, 255, 0);
+    let adapters = vec![
+        (ip(192, 168, 50, 12), mask24), // Wi-Fi LAN (default route)
+        (ip(192, 168, 60, 1), mask24),  // VMnet1 host-only
+        (ip(192, 168, 70, 1), mask24),   // VMnet8 NAT
+    ];
+    let any = Ipv4Addr::UNSPECIFIED;
+
+    // ProxyDHCP on Windows: every adapter, each advertising its own address.
+    let plans = plan_listeners(any, true, true, ip(192, 168, 50, 12), ip(192, 168, 50, 100), &adapters);
+    assert_eq!(plans.len(), 3);
+    assert!(plans.iter().all(|p| p.identity == Some(p.bind)));
+
+    // Full DHCP serves exactly one subnet: only the adapter the pool lives on, identity left to config.
+    let plans = plan_listeners(any, false, true, ip(192, 168, 70, 1), ip(192, 168, 70, 100), &adapters);
+    assert_eq!(plans, vec![ListenPlan { bind: ip(192, 168, 70, 1), identity: None }]);
+
+    // Full DHCP whose pool matches no adapter falls back to the legacy wildcard socket.
+    let plans = plan_listeners(any, false, true, ip(10, 99, 0, 1), ip(10, 99, 0, 100), &adapters);
+    assert_eq!(plans, vec![ListenPlan { bind: any, identity: None }]);
+
+    // An explicit bind address, or a platform without per-adapter support, is respected as-is.
+    let plans = plan_listeners(ip(192, 168, 60, 1), true, true, ip(192, 168, 50, 12), ip(192, 168, 50, 100), &adapters);
+    assert_eq!(plans, vec![ListenPlan { bind: ip(192, 168, 60, 1), identity: None }]);
+    let plans = plan_listeners(any, true, false, ip(192, 168, 50, 12), ip(192, 168, 50, 100), &adapters);
+    assert_eq!(plans, vec![ListenPlan { bind: any, identity: None }]);
+
+    // No adapters detected: never end up with zero listeners.
+    assert_eq!(plan_listeners(any, true, true, ip(1, 1, 1, 1), ip(1, 1, 1, 2), &[]).len(), 1);
+}
+
+fn raw_pxe_discover(mac: [u8; 6], ipxe: bool) -> Vec<u8> {
+    let mut opts = vec![(60u8, b"PXEClient:Arch:00000".to_vec()), (93, vec![0, 0])];
+    if ipxe {
+        opts.push((77, b"iPXE".to_vec()));
+    }
+    let pkt = build_client_dhcp(DHCP_DISCOVER, mac, opts);
+    let list: Vec<(u8, Vec<u8>)> = pkt.options.iter().map(|(&k, v)| (k, v.clone())).collect();
+    pkt.serialize(&list)
+}
+
+#[tokio::test]
+async fn test_proxydhcp_points_client_at_the_adapter_it_arrived_on() {
+    use netbork::protocols::dhcp::process_dhcp_wire;
+    let (base, state) = make_test_state("proxy-identity");
+    let http_port = {
+        let mut cfg = state.config.write().await;
+        cfg.dhcp.server_ip = "192.168.50.12".into();
+        cfg.dhcp.pxe_enabled = true;
+        cfg.netboot.http_base_url = String::new(); // auto: follow the adapter
+        cfg.http_files.port
+    };
+    state.refresh_dhcp_snapshot().await;
+
+    let peer: SocketAddr = "0.0.0.0:68".parse().unwrap();
+    let mac = [0x02, 0x00, 0x5e, 0x10, 0x20, 0x30];
+    let vmnet = Ipv4Addr::new(192, 168, 60, 1);
+    let mut out = [0u8; 576];
+
+    // Legacy BIOS PXE ROM on VMnet1: bootfile via TFTP, but from VMnet1's own address.
+    let raw = raw_pxe_discover(mac, false);
+    let (len, _) = process_dhcp_wire(&state, &raw, peer, true, false, Some(vmnet), &mut out).unwrap();
+    let reply = DhcpPacket::parse(&out[..len]).unwrap();
+    assert_eq!(reply.siaddr, vmnet, "next-server must be the arrival adapter");
+    assert_eq!(reply.options.get(&54).unwrap().as_slice(), &vmnet.octets());
+    assert_eq!(String::from_utf8_lossy(reply.options.get(&66).unwrap()), "192.168.60.1");
+    assert_eq!(String::from_utf8_lossy(reply.options.get(&67).unwrap()), "undionly.kpxe");
+
+    // iPXE already running on that adapter: chain URL uses the adapter, not the Wi-Fi address.
+    let raw = raw_pxe_discover(mac, true);
+    let (len, _) = process_dhcp_wire(&state, &raw, peer, true, false, Some(vmnet), &mut out).unwrap();
+    let reply = DhcpPacket::parse(&out[..len]).unwrap();
+    let url = String::from_utf8_lossy(reply.options.get(&67).unwrap()).into_owned();
+    assert!(
+        url.starts_with(&format!("http://192.168.60.1:{}/netboot/boot.ipxe?mac=02:00:5e:10:20:30", http_port)),
+        "unexpected iPXE URL {}",
+        url
+    );
+
+    // Without an adapter identity the configured server IP is still used (legacy / tests / bench).
+    let (len, _) = process_dhcp_wire(&state, &raw_pxe_discover(mac, false), peer, true, false, None, &mut out).unwrap();
+    assert_eq!(DhcpPacket::parse(&out[..len]).unwrap().siaddr, Ipv4Addr::new(192, 168, 50, 12));
+
+    // A pinned HTTP base URL always wins.
+    state.config.write().await.netboot.http_base_url = "http://pxe.example.lan:9000".into();
+    state.refresh_dhcp_snapshot().await;
+    let (len, _) = process_dhcp_wire(&state, &raw_pxe_discover(mac, true), peer, true, false, Some(vmnet), &mut out).unwrap();
+    let reply = DhcpPacket::parse(&out[..len]).unwrap();
+    assert!(String::from_utf8_lossy(reply.options.get(&67).unwrap()).starts_with("http://pxe.example.lan:9000/netboot/boot.ipxe"));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[tokio::test]
+async fn test_ipxe_scripts_follow_the_clients_host_header_unless_base_is_pinned() {
+    let (base, state) = make_test_state("host-hdr");
+    let port = state.config.read().await.http_files.port;
+    state.config.write().await.netboot.http_base_url = String::new();
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let st = state.clone();
+    let h = tokio::spawn(async move { run_http_server(st, false, sd_rx).await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    let client = reqwest::Client::new();
+    let fetch = |path: &'static str, host: &'static str| {
+        let c = client.clone();
+        async move {
+            c.get(format!("http://127.0.0.1:{}{}", port, path))
+                .header("Host", host)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        }
+    };
+
+    // Menu and entry scripts use the address the client reached us on.
+    let menu = fetch("/netboot/boot.ipxe", "192.168.60.1:8000").await;
+    assert!(menu.contains("set netbork-base http://192.168.60.1:8000"), "{}", menu);
+    let entry = fetch("/netboot/entry/alpine-netboot.ipxe", "192.168.60.1:8000").await;
+    assert!(entry.contains("set base http://192.168.60.1:8000"), "{}", entry);
+
+    // Garbage Host values never reach a script: we fall back to the configured address.
+    let weird = fetch("/netboot/boot.ipxe", "bad host!;goto evil").await;
+    assert!(!weird.contains("evil"));
+    assert!(weird.contains("set netbork-base http://127.0.0.1:"), "{}", weird);
+
+    // An admin-pinned base URL always wins over the Host header.
+    state.config.write().await.netboot.http_base_url = "http://pinned.example:9000".into();
+    let pinned = fetch("/netboot/boot.ipxe", "192.168.60.1:8000").await;
+    assert!(pinned.contains("set netbork-base http://pinned.example:9000"), "{}", pinned);
+
+    let _ = sd_tx.send(true);
+    let _ = h.await;
+    let _ = std::fs::remove_dir_all(base);
+}

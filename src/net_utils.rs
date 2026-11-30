@@ -45,6 +45,27 @@ pub fn list_interfaces() -> Vec<NetworkInterfaceInfo> {
     out
 }
 
+/// Non-loopback, non-link-local IPv4 addresses of this host as `(ip, netmask, adapter name)`.
+pub fn local_ipv4_interfaces() -> Vec<(Ipv4Addr, Ipv4Addr, String)> {
+    let mut out: Vec<(Ipv4Addr, Ipv4Addr, String)> = Vec::new();
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            if iface.is_loopback() {
+                continue;
+            }
+            if let if_addrs::IfAddr::V4(v4) = &iface.addr {
+                if v4.ip.is_unspecified() || v4.ip.is_link_local() {
+                    continue;
+                }
+                if !out.iter().any(|(ip, _, _)| *ip == v4.ip) {
+                    out.push((v4.ip, v4.netmask, iface.name.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn detect_primary_ipv4() -> Option<Ipv4Addr> {
     // Prefer a real routed IPv4 via UDP connect trick (doesn't send packets)
     if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {

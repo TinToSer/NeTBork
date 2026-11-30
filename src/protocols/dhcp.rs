@@ -2,7 +2,7 @@ use crate::config::AppConfig;
 use crate::net_utils::{bind_udp_socket, format_mac_bytes, parse_mac_bytes};
 use crate::state::AppState;
 use crate::supervisor::ServiceKind;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -102,6 +102,10 @@ pub struct FastDhcpSnapshot {
     pub uefi_ia32_bootfile: String,
     pub uefi_arm64_bootfile: String,
     pub http_base_url: String,
+    /// True when the admin pinned `netboot.http_base_url`; otherwise the base follows the adapter
+    /// the client talked to (multi-homed hosts).
+    pub http_base_explicit: bool,
+    pub http_port: u16,
     pub common_opts_with_lease: Vec<u8>,
     pub common_opts_no_lease: Vec<u8>,
     pub res_by_mac: HashMap<[u8; 6], StaticReservationFast>,
@@ -213,6 +217,8 @@ impl FastDhcpSnapshot {
             uefi_ia32_bootfile: cfg.netboot.uefi_ia32_bootfile.clone(),
             uefi_arm64_bootfile: cfg.netboot.uefi_arm64_bootfile.clone(),
             http_base_url: cfg.effective_http_base_url(),
+            http_base_explicit: !cfg.netboot.http_base_url.trim().is_empty(),
+            http_port: cfg.http_files.port,
             common_opts_with_lease: common_with_lease,
             common_opts_no_lease: common_no_lease,
             res_by_mac,
@@ -954,15 +960,33 @@ fn finish_stack_packet(out: &mut [u8; 576], mut pos: usize) -> usize {
     pos
 }
 
+/// HTTP base URL a client talking to `server_ip` should use: the admin-pinned one if set, otherwise
+/// derived from the address the client is already talking to (the DHCP server / adapter IP itself).
+fn http_base_for(snap: &FastDhcpSnapshot, server_ip: Ipv4Addr) -> String {
+    if snap.http_base_explicit {
+        snap.http_base_url.clone()
+    } else if snap.http_port == 80 {
+        format!("http://{}", server_ip)
+    } else {
+        format!("http://{}:{}", server_ip, snap.http_port)
+    }
+}
+
 fn resolve_pxe_target_fast(
     snap: &FastDhcpSnapshot,
     req: &FastDhcpRequest<'_>,
+    server_ip: Ipv4Addr,
 ) -> (String, Ipv4Addr, Option<&'static [u8]>) {
     if req.is_ipxe() {
         let mac = format_mac_bytes(&req.mac);
         let arch_code = req.client_arch.unwrap_or(0);
-        let url = format!("{}/netboot/boot.ipxe?mac={}&arch={}", snap.http_base_url, mac, arch_code);
-        return (url, snap.server_ip, None);
+        let url = format!(
+            "{}/netboot/boot.ipxe?mac={}&arch={}",
+            http_base_for(snap, server_ip),
+            mac,
+            arch_code
+        );
+        return (url, server_ip, None);
     }
 
     let efi_file = match req.client_arch {
@@ -973,11 +997,15 @@ fn resolve_pxe_target_fast(
     };
 
     if req.is_uefi_http_boot() && snap.uefi_http_boot_enabled {
-        let url = format!("{}/bootloaders/{}", snap.http_base_url, efi_file.trim_start_matches('/'));
-        return (url, snap.server_ip, Some(b"HTTPClient"));
+        let url = format!(
+            "{}/bootloaders/{}",
+            http_base_for(snap, server_ip),
+            efi_file.trim_start_matches('/')
+        );
+        return (url, server_ip, Some(b"HTTPClient"));
     }
 
-    (efi_file.to_string(), snap.server_ip, Some(b"PXEClient"))
+    (efi_file.to_string(), server_ip, Some(b"PXEClient"))
 }
 
 static LAST_DHCP_LOG_MS: AtomicU64 = AtomicU64::new(0);
@@ -1007,12 +1035,17 @@ fn maybe_log_dhcp_event(state: &Arc<AppState>, service: &'static str, mac: [u8; 
 /// ULTRAFAST zero-allocation wire-to-wire DHCPv4 + ProxyDHCP packet processor.
 /// Writes the reply directly into `out_buf` and returns `(reply_len, reply_target)`.
 #[inline]
+///
+/// `local_ip` is the address of the adapter the request arrived on (multi-adapter listening). In
+/// ProxyDHCP mode it becomes the identity (next-server, server id, TFTP name, boot URL host) the
+/// client is told to contact, so a VM on a host-only/NAT network is pointed at a reachable address.
 pub fn process_dhcp_wire(
     state: &Arc<AppState>,
     raw: &[u8],
     peer: SocketAddr,
     proxy_only: bool,
     from_proxy_port: bool,
+    local_ip: Option<Ipv4Addr>,
     out_buf: &mut [u8; 576],
 ) -> Option<(usize, SocketAddr)> {
     let req = FastDhcpRequest::parse(raw)?;
@@ -1030,7 +1063,15 @@ pub fn process_dhcp_wire(
             DHCP_REQUEST => DHCP_ACK,
             _ => return None,
         };
-        let (bootfile, siaddr, vendor_override) = resolve_pxe_target_fast(&snap, &req);
+        let identity_str;
+        let (identity, identity_s): (Ipv4Addr, &str) = match local_ip {
+            Some(ip) if ip != snap.server_ip => {
+                identity_str = ip.to_string();
+                (ip, identity_str.as_str())
+            }
+            _ => (snap.server_ip, snap.server_ip_str.as_str()),
+        };
+        let (bootfile, siaddr, vendor_override) = resolve_pxe_target_fast(&snap, &req, identity);
         let mut pos = write_stack_header(
             out_buf,
             &req,
@@ -1040,14 +1081,14 @@ pub fn process_dhcp_wire(
             bootfile.as_bytes(),
         );
         push_stack_opt(out_buf, &mut pos, 53, &[reply_type]);
-        push_stack_opt(out_buf, &mut pos, 54, &snap.server_ip.octets());
+        push_stack_opt(out_buf, &mut pos, 54, &identity.octets());
         if let Some(vc) = vendor_override {
             push_stack_opt(out_buf, &mut pos, 60, vc);
         }
         if !req.client_uuid.is_empty() {
             push_stack_opt(out_buf, &mut pos, 97, req.client_uuid);
         }
-        push_stack_opt(out_buf, &mut pos, 66, snap.server_ip_str.as_bytes());
+        push_stack_opt(out_buf, &mut pos, 66, identity_s.as_bytes());
         push_stack_opt(out_buf, &mut pos, 67, bootfile.as_bytes());
         if vendor_override == Some(b"PXEClient") {
             push_stack_opt(out_buf, &mut pos, 43, &[6, 1, 8, 255]);
@@ -1085,7 +1126,7 @@ pub fn process_dhcp_wire(
 
             let is_pxe = snap.pxe_enabled && req.is_pxe_client();
             let (bootfile_opt, siaddr, vendor_override) = if is_pxe {
-                let (bf, si, vo) = resolve_pxe_target_fast(&snap, &req);
+                let (bf, si, vo) = resolve_pxe_target_fast(&snap, &req, snap.server_ip);
                 (Some(bf), si, vo)
             } else {
                 (None, snap.server_ip, None)
@@ -1207,7 +1248,7 @@ pub fn process_dhcp_wire(
 
             let is_pxe = snap.pxe_enabled && req.is_pxe_client();
             let (bootfile_opt, siaddr, vendor_override) = if is_pxe {
-                let (bf, si, vo) = resolve_pxe_target_fast(&snap, &req);
+                let (bf, si, vo) = resolve_pxe_target_fast(&snap, &req, snap.server_ip);
                 (Some(bf), si, vo)
             } else {
                 (None, snap.server_ip, None)
@@ -1293,7 +1334,7 @@ pub async fn process_dhcp_packet(
     let raw = req.serialize(&opts);
     let mut out = [0u8; 576];
     let peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 68));
-    let (len, _) = process_dhcp_wire(&state, &raw, peer, proxy_only, from_proxy_port, &mut out)?;
+    let (len, _) = process_dhcp_wire(&state, &raw, peer, proxy_only, from_proxy_port, None, &mut out)?;
     Some(out[..len].to_vec())
 }
 
@@ -1319,6 +1360,117 @@ pub async fn run_dhcp_server(
     run_dhcp_on_ports(state, proxy_only, 67, cfg.proxy_port, shutdown).await
 }
 
+/// One DHCP/ProxyDHCP listening endpoint: the address the sockets bind to, plus the adapter
+/// identity advertised to clients that arrive on it (ProxyDHCP on multi-adapter hosts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListenPlan {
+    pub bind: Ipv4Addr,
+    pub identity: Option<Ipv4Addr>,
+}
+
+fn same_subnet(a: Ipv4Addr, b: Ipv4Addr, mask: Ipv4Addr) -> bool {
+    let m = u32::from(mask);
+    (u32::from(a) & m) == (u32::from(b) & m)
+}
+
+/// Decides which local addresses the DHCP/ProxyDHCP sockets bind to.
+///
+/// A socket bound to `0.0.0.0` answers PXE clients with a *limited broadcast*, which the OS sends out of
+/// a single adapter (the lowest-metric route). On a host with several adapters (VMware VMnets, Hyper-V
+/// switches, WSL, Docker...) every client not on that adapter never hears the reply. With
+/// `per_adapter` (Windows, where a socket bound to an adapter's address both receives that adapter's
+/// broadcasts and sends broadcasts out of it) we bind one socket per adapter instead:
+///
+/// * ProxyDHCP: every adapter, each advertising its *own* address as next-server.
+/// * Full DHCP: only adapters on the subnet the configured pool lives in (a pool is single-subnet).
+/// * An explicit `bind_ip`, or no matching adapter, keeps the legacy single-socket behaviour.
+pub fn plan_listeners(
+    bind_ip: Ipv4Addr,
+    proxy_only: bool,
+    per_adapter: bool,
+    server_ip: Ipv4Addr,
+    pool_start: Ipv4Addr,
+    adapters: &[(Ipv4Addr, Ipv4Addr)],
+) -> Vec<ListenPlan> {
+    let legacy = || {
+        vec![ListenPlan {
+            bind: bind_ip,
+            identity: None,
+        }]
+    };
+    if !bind_ip.is_unspecified() || !per_adapter {
+        return legacy();
+    }
+    if proxy_only {
+        if adapters.is_empty() {
+            return legacy();
+        }
+        return adapters
+            .iter()
+            .map(|(ip, _)| ListenPlan {
+                bind: *ip,
+                identity: Some(*ip),
+            })
+            .collect();
+    }
+    let matching: Vec<ListenPlan> = adapters
+        .iter()
+        .filter(|(ip, mask)| {
+            *ip == server_ip || same_subnet(*ip, server_ip, *mask) || same_subnet(*ip, pool_start, *mask)
+        })
+        .map(|(ip, _)| ListenPlan {
+            bind: *ip,
+            identity: None,
+        })
+        .collect();
+    if matching.is_empty() {
+        legacy()
+    } else {
+        matching
+    }
+}
+
+/// Receive/reply loop for a single DHCP-family socket.
+async fn dhcp_socket_loop(
+    state: Arc<AppState>,
+    sock: Arc<tokio::net::UdpSocket>,
+    proxy_only: bool,
+    from_proxy_port: bool,
+    local_ip: Option<Ipv4Addr>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut rx_buf = [0u8; 1500];
+    let mut tx_buf = [0u8; 576];
+    loop {
+        tokio::select! {
+            biased;
+            recv = sock.recv_from(&mut rx_buf) => {
+                let (len, peer) = match recv {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::warn!("DHCP recv error: {}", e);
+                        // Avoid a hot spin if the socket is persistently failing.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                if let Some((rlen, target)) = process_dhcp_wire(
+                    &state, &rx_buf[..len], peer, proxy_only, from_proxy_port, local_ip, &mut tx_buf,
+                ) {
+                    if let Err(e) = sock.send_to(&tx_buf[..rlen], target).await {
+                        tracing::debug!("DHCP send_to {} failed: {}", target, e);
+                    }
+                }
+            }
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Production ultra-low-latency inline DHCP/ProxyDHCP UDP engine (configurable ports for tests & benchmarks).
 pub async fn run_dhcp_on_ports(
     state: Arc<AppState>,
@@ -1336,92 +1488,97 @@ pub async fn run_dhcp_on_ports(
     };
 
     let bind_ip: Ipv4Addr = cfg.bind_ip.parse().unwrap_or(Ipv4Addr::UNSPECIFIED);
-    let main_addr = SocketAddr::V4(SocketAddrV4::new(bind_ip, dhcp_port));
-    let main_sock = Arc::new(bind_udp_socket(main_addr, true).with_context(|| {
-        format!(
-            "Failed to bind DHCP UDP socket on {} (Tip: port 67 requires Administrator/root privileges and no conflicting DHCP service)",
-            main_addr
-        )
-    })?);
+    let snap = state.get_dhcp_snapshot();
+    let adapters_full = crate::net_utils::local_ipv4_interfaces();
+    let adapters: Vec<(Ipv4Addr, Ipv4Addr)> = adapters_full.iter().map(|(ip, mask, _)| (*ip, *mask)).collect();
+    let pool_start = cfg.pool_start.parse::<Ipv4Addr>().unwrap_or(snap.server_ip);
+    let plans = plan_listeners(
+        bind_ip,
+        proxy_only,
+        cfg!(windows),
+        snap.server_ip,
+        pool_start,
+        &adapters,
+    );
 
-    let proxy_sock = if cfg.pxe_enabled && proxy_port > 0 {
-        let p_addr = SocketAddr::V4(SocketAddrV4::new(bind_ip, proxy_port));
-        match bind_udp_socket(p_addr, true) {
-            Ok(s) => Some(Arc::new(s)),
+    let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut bound_labels: Vec<String> = Vec::new();
+    let mut last_err: Option<anyhow::Error> = None;
+    let want_proxy_port = cfg.pxe_enabled && proxy_port > 0;
+
+    for plan in &plans {
+        let main_addr = SocketAddr::V4(SocketAddrV4::new(plan.bind, dhcp_port));
+        let main_sock = match bind_udp_socket(main_addr, true) {
+            Ok(s) => Arc::new(s),
             Err(e) => {
-                tracing::warn!("Could not bind ProxyDHCP BINL port {}: {}", p_addr, e);
-                None
+                tracing::warn!("Could not bind DHCP socket on {}: {}", main_addr, e);
+                last_err = Some(e.context(format!(
+                    "Failed to bind DHCP UDP socket on {} (Tip: port 67 requires Administrator/root privileges and no conflicting DHCP service)",
+                    main_addr
+                )));
+                continue;
+            }
+        };
+        tasks.push(tokio::spawn(dhcp_socket_loop(
+            state.clone(),
+            main_sock,
+            proxy_only,
+            false,
+            plan.identity,
+            shutdown.clone(),
+        )));
+
+        if want_proxy_port {
+            let p_addr = SocketAddr::V4(SocketAddrV4::new(plan.bind, proxy_port));
+            match bind_udp_socket(p_addr, true) {
+                Ok(s) => tasks.push(tokio::spawn(dhcp_socket_loop(
+                    state.clone(),
+                    Arc::new(s),
+                    true,
+                    true,
+                    plan.identity,
+                    shutdown.clone(),
+                ))),
+                Err(e) => tracing::warn!("Could not bind ProxyDHCP BINL port {}: {}", p_addr, e),
             }
         }
-    } else {
-        None
-    };
 
-    let status_addr = if proxy_sock.is_some() {
+        let label = if plan.bind.is_unspecified() {
+            "all adapters".to_string()
+        } else {
+            adapters_full
+                .iter()
+                .find(|(ip, _, _)| *ip == plan.bind)
+                .map(|(ip, _, name)| format!("{} [{}]", ip, name))
+                .unwrap_or_else(|| plan.bind.to_string())
+        };
+        bound_labels.push(label);
+    }
+
+    if tasks.is_empty() {
+        return Err(last_err.unwrap_or_else(|| anyhow!("No DHCP listening address could be bound")));
+    }
+
+    let ports = if want_proxy_port {
         format!("UDP :{} + :{}", dhcp_port, proxy_port)
     } else {
         format!("UDP :{}", dhcp_port)
     };
-    state
-        .supervisor
-        .set_running(kind, status_addr, &state)
-        .await;
+    let status_addr = if bound_labels.len() == 1 && plans[0].bind.is_unspecified() {
+        ports
+    } else {
+        format!("{} on {}", ports, bound_labels.join(", "))
+    };
+    state.supervisor.set_running(kind, status_addr, &state).await;
 
-    let mut proxy_handle = None;
-    if let Some(psock) = proxy_sock {
-        let st_p = state.clone();
-        let mut sd_p = shutdown.clone();
-        proxy_handle = Some(tokio::spawn(async move {
-            let mut rx_buf = [0u8; 1500];
-            let mut tx_buf = [0u8; 576];
-            loop {
-                tokio::select! {
-                    biased;
-                    recv = psock.recv_from(&mut rx_buf) => {
-                        if let Ok((len, peer)) = recv {
-                            if let Some((rlen, target)) = process_dhcp_wire(&st_p, &rx_buf[..len], peer, true, true, &mut tx_buf) {
-                                let _ = psock.send_to(&tx_buf[..rlen], target).await;
-                            }
-                        }
-                    }
-                    _ = sd_p.changed() => {
-                        if *sd_p.borrow() { break; }
-                    }
-                }
-            }
-        }));
-    }
-
-    // Tight zero-allocation hot receive/reply loop
-    let mut rx_buf = [0u8; 1500];
-    let mut tx_buf = [0u8; 576];
+    // Idle until stopped; all receive/reply work happens in the per-socket tasks.
     loop {
-        tokio::select! {
-            biased;
-            recv = main_sock.recv_from(&mut rx_buf) => {
-                let (len, peer) = match recv {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tracing::warn!("DHCP recv error: {}", e);
-                        continue;
-                    }
-                };
-                if let Some((rlen, target)) = process_dhcp_wire(&state, &rx_buf[..len], peer, proxy_only, false, &mut tx_buf) {
-                    if let Err(e) = main_sock.send_to(&tx_buf[..rlen], target).await {
-                        tracing::debug!("DHCP send_to {} failed: {}", target, e);
-                    }
-                }
-            }
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    break;
-                }
-            }
+        if shutdown.changed().await.is_err() || *shutdown.borrow() {
+            break;
         }
     }
-
-    if let Some(h) = proxy_handle {
-        h.abort();
+    for t in tasks {
+        let _ = tokio::time::timeout(Duration::from_millis(500), t).await;
     }
     // Flush any pending leases cleanly on service stop
     state.leases.flush_to_disk_async().await;
@@ -1488,7 +1645,7 @@ pub async fn run_dhcp_benchmark(clients: usize) -> Result<DhcpBenchReport> {
     let t_cpu = Instant::now();
     let mut cpu_ok = 0usize;
     for pkt in &disc_packets {
-        if process_dhcp_wire(&state, pkt, peer, false, false, &mut out).is_some() {
+        if process_dhcp_wire(&state, pkt, peer, false, false, None, &mut out).is_some() {
             cpu_ok += 1;
         }
     }

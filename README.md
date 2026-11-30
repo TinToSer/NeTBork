@@ -126,6 +126,8 @@ Long operations run as **background jobs** with byte-accurate progress, smoothed
 4. Set TFTP to UDP `69`, start **ProxyDHCP** (coexists safely with your existing LAN router) or **Full DHCPv4**, and PXE-boot any BIOS, UEFI x64, ARM64, or UEFI HTTP Boot machine.
 5. **Windows installs:** WinPE boots straight from NetBork over HTTP, but stock WinPE cannot mount HTTP/WebDAV shares and ships no HTTP client. To run Windows Setup over the network, share the extracted ISO folder over SMB and enter its UNC path (plus optional read-only credentials) as the profile's **SMB Install Share** — the injected `startnet.cmd` maps it and launches `setup.exe` automatically.
 
+> **Hosts with several network adapters (VMware VMnets, Hyper-V/WSL switches, Docker):** on Windows, NetBork's DHCP/ProxyDHCP listens on each adapter separately, replies out of the adapter the client is on, and hands out *that adapter's* address as the boot server, so VMs on host-only, NAT or bridged virtual networks are served correctly. iPXE scripts use the address each client connected to unless you pin `netboot.http_base_url`. Two things to know: **ProxyDHCP only adds the boot file** — the network still needs a normal DHCP server to hand out IP addresses (your router, VMware's vmnet DHCP, or switch NetBork to **Full DHCP** with a pool on that network, in which case it serves only the adapter the pool belongs to); and on Linux/macOS NetBork still uses one socket for all adapters, so set the DHCP `bind_ip` if you need to pin it.
+
 > Validated end-to-end in QEMU: Ubuntu 24.04.3 live server reaches its installer and Windows 10 1909 boots WinPE via `wimboot`, under both legacy BIOS (iPXE) and UEFI (`ipxe.efi`).
 
 ---
