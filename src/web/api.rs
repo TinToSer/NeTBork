@@ -1,10 +1,12 @@
 use crate::config::{
     AppConfig, DhcpConfig, DhcpMode, DhcpReservation, DnsConfig, DnsRecordConfig, NetBootConfig,
-    NetBootEntry,
+    NetBootEntry, UnattendForm,
 };
 use crate::net_utils::{guess_mime, list_interfaces, normalize_mac, safe_join};
 use crate::protocols::iso_reader::IsoArchive;
 use crate::jobs::spawn_job;
+use crate::protocols::netboot::{answer_source, iso_answer_file, AnswerSource};
+use crate::protocols::unattend::{build_answer_file, read_wim_images, Layout};
 use crate::protocols::netboot::{
     download_bootloader_asset, generate_entry_script, generate_ipxe_menu, import_iso_image,
     is_known_bootloader, list_bootloader_assets,
@@ -70,6 +72,9 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/netboot/iso/inspect", post(inspect_iso_api))
         .route("/netboot/iso/import", post(import_iso_api))
         .route("/netboot/preview", get(preview_netboot))
+        // Unattended-install wizard helpers
+        .route("/netboot/entries/{id}/windows-info", get(windows_info))
+        .route("/netboot/unattend/preview", post(unattend_preview))
         // Background jobs (ISO import, bootloader downloads) with live progress
         .route("/jobs", get(list_jobs))
         .route("/jobs/{id}", get(get_job))
@@ -958,6 +963,77 @@ struct PreviewQuery {
     entry_id: Option<String>,
     #[serde(default)]
     mac: Option<String>,
+}
+
+/// What the unattended-install form needs to know about a Windows profile: the editions inside
+/// `install.wim`, whether the ISO ships its own answer file, which answer source is active, and
+/// whether FTP staging will work.
+async fn windows_info(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let cfg = state.config.read().await.clone();
+    let entry = cfg
+        .netboot
+        .entries
+        .iter()
+        .find(|e| e.id == id)
+        .cloned()
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "NetBoot entry not found"))?;
+    let base = cfg.effective_http_base_url();
+
+    let info = tokio::task::spawn_blocking(move || {
+        let image = crate::protocols::winpe::install_image(&cfg, &entry);
+        let (images, images_error) = match &image {
+            Some((_, _, path)) => match read_wim_images(path) {
+                Ok(v) => (v, None),
+                Err(e) => (Vec::new(), Some(format!("{:#}", e))),
+            },
+            None => (Vec::new(), None),
+        };
+        let iso_answer = iso_answer_file(&cfg, &entry);
+        let source = match answer_source(&cfg, &entry) {
+            Some(AnswerSource::Override) => Some("override"),
+            Some(AnswerSource::Form) => Some("form"),
+            Some(AnswerSource::Iso) => Some("iso"),
+            None => None,
+        };
+        let ftp = crate::protocols::winpe::ftp_staging_status(&cfg, &entry, &base);
+        json!({
+            "entry_id": entry.id,
+            "extracted_tree": !entry.install_share_path.trim().is_empty(),
+            "install_image": image.as_ref().map(|(name, bytes, _)| json!({ "file": name, "bytes": bytes })),
+            "images": images,
+            "images_error": images_error,
+            "iso_answer_file": iso_answer.is_some(),
+            "iso_answer_file_bytes": iso_answer.and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()),
+            "active_answer_source": source,
+            "ftp_staging_ready": ftp.is_ok(),
+            "ftp_staging_reason": ftp.err(),
+        })
+    })
+    .await
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(info))
+}
+
+#[derive(Deserialize)]
+struct UnattendPreviewReq {
+    form: UnattendForm,
+}
+
+/// Renders the answer file the form would generate, for both firmware layouts, without saving anything.
+async fn unattend_preview(Json(req): Json<UnattendPreviewReq>) -> Json<serde_json::Value> {
+    let render = |layout: Layout| {
+        let a = build_answer_file(&req.form, layout);
+        json!({
+            "layout": layout.tag(),
+            "windows_partition_id": layout.windows_partition_id(),
+            "xml": a.xml,
+            "warnings": a.warnings,
+        })
+    };
+    Json(json!({ "gpt": render(Layout::Gpt), "mbr": render(Layout::Mbr) }))
 }
 
 async fn preview_netboot(

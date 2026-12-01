@@ -1,6 +1,7 @@
-use crate::config::{AppConfig, NetBootEntry, NetBootOsType};
+use crate::config::{AppConfig, NetBootEntry, NetBootOsType, UnattendForm};
 use crate::net_utils::normalize_mac;
 use crate::protocols::iso_reader::{IsoArchive, IsoInspectionResult, ProgressSink};
+use crate::protocols::unattend::{build_answer_file, AnswerFile, Layout};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -176,7 +177,7 @@ fn parse_query_params(query: &str) -> HashMap<String, String> {
     map
 }
 
-fn clean_http_rel(path: &str) -> String {
+pub(crate) fn clean_http_rel(path: &str) -> String {
     path.replace('\\', "/").trim_start_matches('/').to_string()
 }
 
@@ -435,11 +436,24 @@ pub fn generate_entry_script(cfg: &AppConfig, entry_id: &str) -> Option<String> 
                     entry.id
                 ));
             }
-            if has_answer_file(cfg, entry) {
-                s.push_str(&format!(
-                    "initrd --name autounattend.xml ${{base}}/netboot/winpe/{}/autounattend.xml autounattend.xml\n",
-                    entry.id
-                ));
+            match answer_source(cfg, entry) {
+                Some(AnswerSource::Override) | Some(AnswerSource::Iso) => {
+                    s.push_str(&format!(
+                        "initrd --name autounattend.xml ${{base}}/netboot/winpe/{}/autounattend.xml autounattend.xml\n",
+                        entry.id
+                    ));
+                }
+                Some(AnswerSource::Form) => {
+                    // One generated file per firmware layout; startnet.cmd picks the right one.
+                    for tag in ["gpt", "mbr"] {
+                        s.push_str(&format!(
+                            "initrd --name autounattend-{tag}.xml ${{base}}/netboot/winpe/{}/autounattend-{tag}.xml autounattend-{tag}.xml\n",
+                            entry.id,
+                            tag = tag
+                        ));
+                    }
+                }
+                None => {}
             }
             if !bcd.is_empty() {
                 s.push_str(&format!("initrd --name BCD ${{base}}/{} BCD\n", bcd));
@@ -472,117 +486,47 @@ pub fn generate_entry_script(cfg: &AppConfig, entry_id: &str) -> Option<String> 
 pub fn generate_winpe_virtual_file(cfg: &AppConfig, entry_id: &str, filename: &str) -> Option<String> {
     let entry = cfg.netboot.entries.iter().find(|e| e.id == entry_id)?;
     let base = cfg.effective_http_base_url();
-    let share_rel = clean_http_rel(&entry.install_share_path);
 
     match filename.to_lowercase().as_str() {
         "winpeshl.ini" => Some("[LaunchApps]\r\n\"startnet.cmd\"\r\n".to_string()),
-        "startnet.cmd" => {
-            let unattend_flag = if has_answer_file(cfg, entry) {
-                " /unattend:X:\\Windows\\System32\\autounattend.xml"
-            } else {
-                ""
-            };
-            // Verified on real Windows 10 PE: no WebClient (no WebDAV drives), no curl/PowerShell/
-            // bitsadmin, but SMB, ftp.exe and diskpart exist. Install source, in order of preference:
-            //   1. an SMB share, when the profile configures one (nothing is downloaded);
-            //   2. FTP staging: download install.wim from NetBork's own FTP server onto a staging
-            //      partition created with diskpart, then run Setup with /installfrom (nothing to
-            //      prepare on the server);
-            //   3. otherwise print precise guidance.
-            let smb = entry.smb_share.trim().replace('/', "\\");
-            let smb_block = if smb.is_empty() {
-                String::new()
-            } else {
-                let creds = if entry.smb_user.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        " \"{}\" /user:\"{}\"",
-                        cmd_quoted(&entry.smb_password),
-                        cmd_quoted(entry.smb_user.trim())
-                    )
-                };
-                format!(
-                    "echo Mapping SMB installation source {} to Z: ...\n\
-                     net use Z: \"{}\"{} /persistent:no\n\
-                     dir Z:\\ >nul 2>&1\n\
-                     if not errorlevel 1 goto :mapped\n\
-                     echo [WARN] SMB mapping failed.\n",
-                    cmd_echo(&smb),
-                    cmd_quoted(&smb),
-                    creds
-                )
-            };
-            let share_hint = if share_rel.is_empty() {
-                "the extracted ISO root".to_string()
-            } else {
-                format!("[NetBork shared files]\\{}", share_rel.replace('/', "\\"))
-            };
-
-            let (after_smb, ftp_block, ftp_reason) = match plan_ftp_staging(cfg, entry, &base) {
-                Ok(plan) => ("goto :ftpstage".to_string(), ftp_staging_block(&plan), String::new()),
-                Err(reason) => (
-                    "goto :nosource".to_string(),
-                    String::new(),
-                    format!("echo        FTP staging is unavailable: {}\n", cmd_echo(&reason)),
-                ),
-            };
-
-            let template = r#"@echo off
-echo ============================================================
-echo   NetBork Windows Network Setup Bootstrapper
-echo   Profile: @NAME@
-echo ============================================================
-echo Initializing WinPE network stack...
-wpeinit
-wpeutil DisableFirewall >nul 2>&1
-ping -n 4 127.0.0.1 >nul
-@SMB@@AFTERSMB@
-:mapped
-if exist Z:\setup.exe (
-    echo Launching Windows Setup from Z:\setup.exe ...
-    Z:\setup.exe@UNATTEND@
-    goto :eof
-)
-if exist Z:\sources\setup.exe (
-    echo Launching Windows Setup from Z:\sources\setup.exe ...
-    Z:\sources\setup.exe@UNATTEND@
-    goto :eof
-)
-echo [WARN] Z: is mapped but has no setup.exe - point the share at the extracted ISO root.
-goto :shell
-:nosource
-echo.
-echo [INFO] No Windows installation source could be reached.
-echo        Windows PE cannot open HTTP/WebDAV shares and has no HTTP client.
-@REASON@echo        Easiest fix: share the extracted ISO folder over SMB: @HINT@
-echo        then set the SMB install share on this NetBork profile, or map it by hand:
-echo            net use Z: \\SERVER\SHARE   then   Z:\setup.exe
-goto :shell
-@FTPBLOCK@:shell
-echo Dropping to interactive WinPE command prompt...
-cmd.exe
-"#;
-            let script = template
-                .replace("@NAME@", &cmd_echo(&entry.name))
-                .replace("@SMB@", &smb_block)
-                .replace("@AFTERSMB@", &after_smb)
-                .replace("@UNATTEND@", unattend_flag)
-                .replace("@REASON@", &ftp_reason)
-                .replace("@HINT@", &cmd_echo(&share_hint))
-                .replace("@FTPBLOCK@", &ftp_block);
-            // WinPE batch files need CRLF line endings.
-            Some(script.replace("\r\n", "\n").replace('\n', "\r\n"))
-        }
+        "startnet.cmd" => Some(crate::protocols::winpe::startnet_cmd(cfg, entry, &base)),
         "autounattend.xml" => winpe_answer_file_bytes(cfg, entry_id)
             .map(|b| String::from_utf8_lossy(&b).into_owned()),
-        _ => None,
+        other => {
+            // autounattend-gpt.xml / autounattend-mbr.xml: generated from the unattended-install form.
+            let layout = other
+                .strip_prefix("autounattend-")
+                .and_then(|r| r.strip_suffix(".xml"))
+                .and_then(Layout::from_tag)?;
+            winpe_generated_answer_file(cfg, entry_id, layout).map(|a| a.xml)
+        }
+    }
+}
+
+/// Where the answer file Setup receives comes from. Precedence: an explicit raw override on the
+/// profile, then the unattended-install form (when enabled), then the ISO's own `autounattend.xml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnswerSource {
+    Override,
+    Form,
+    Iso,
+}
+
+pub(crate) fn answer_source(cfg: &AppConfig, entry: &NetBootEntry) -> Option<AnswerSource> {
+    if !entry.autounattend_xml.trim().is_empty() {
+        Some(AnswerSource::Override)
+    } else if entry.unattend.enabled {
+        Some(AnswerSource::Form)
+    } else if iso_answer_file(cfg, entry).is_some() {
+        Some(AnswerSource::Iso)
+    } else {
+        None
     }
 }
 
 /// The answer file Windows Setup would find at the root of the installation media: the
 /// `autounattend.xml` of the extracted ISO (matched case-insensitively, capped at 1 MiB).
-fn iso_answer_file(cfg: &AppConfig, entry: &NetBootEntry) -> Option<std::path::PathBuf> {
+pub(crate) fn iso_answer_file(cfg: &AppConfig, entry: &NetBootEntry) -> Option<std::path::PathBuf> {
     let rel = clean_http_rel(&entry.install_share_path);
     if rel.is_empty() {
         return None;
@@ -599,265 +543,23 @@ fn iso_answer_file(cfg: &AppConfig, entry: &NetBootEntry) -> Option<std::path::P
         .filter(|p| std::fs::metadata(p).map(|m| m.len() <= 1_048_576).unwrap_or(false))
 }
 
-/// True when Setup should be given an answer file: an explicit profile override, or the ISO's own.
-fn has_answer_file(cfg: &AppConfig, entry: &NetBootEntry) -> bool {
-    !entry.autounattend_xml.trim().is_empty() || iso_answer_file(cfg, entry).is_some()
-}
-
-/// Exact bytes of the answer file to inject into Windows PE. An explicit profile override wins;
-/// otherwise the ISO's own `autounattend.xml` is served untouched (encoding and BOM preserved),
-/// so a customised ISO behaves in a network install exactly as it does from DVD or USB.
+/// Exact bytes of the raw answer file to inject into Windows PE as `autounattend.xml`: an explicit
+/// profile override, otherwise the ISO's own file served untouched (encoding and BOM preserved) so a
+/// customised ISO behaves in a network install exactly as it does from DVD or USB. `None` when the
+/// form is the active source (it uses the per-layout files instead).
 pub fn winpe_answer_file_bytes(cfg: &AppConfig, entry_id: &str) -> Option<Vec<u8>> {
     let entry = cfg.netboot.entries.iter().find(|e| e.id == entry_id)?;
-    if !entry.autounattend_xml.trim().is_empty() {
-        return Some(entry.autounattend_xml.clone().into_bytes());
+    match answer_source(cfg, entry)? {
+        AnswerSource::Override => Some(entry.autounattend_xml.clone().into_bytes()),
+        AnswerSource::Iso => std::fs::read(iso_answer_file(cfg, entry)?).ok(),
+        AnswerSource::Form => None,
     }
-    std::fs::read(iso_answer_file(cfg, entry)?).ok()
 }
 
-/// Everything the FTP-staging boot script needs, validated up front.
-struct FtpStaging {
-    host: String,
-    port: u16,
-    remote_path: String,
-    file: String,
-    bytes: u64,
-    mb: u64,
-    stage_mb: u64,
-    unattend: String,
-}
-
-fn is_plain_path(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
-}
-
-/// Decides whether the Windows PE boot script can fetch `install.wim` from NetBork's FTP server.
-/// `Err` carries a human-readable reason that is shown on the client's screen.
-fn plan_ftp_staging(cfg: &AppConfig, entry: &NetBootEntry, base: &str) -> std::result::Result<FtpStaging, String> {
-    if !cfg.ftp.enabled {
-        return Err("NetBork's FTP server is disabled (enable it on the File Servers page)".into());
-    }
-    if !cfg.ftp.allow_anonymous {
-        return Err("anonymous FTP is disabled in NetBork".into());
-    }
-    let norm = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_string();
-    if norm(&cfg.ftp.root_dir) != norm(&cfg.http_files.root_dir) {
-        return Err("the FTP root differs from the HTTP/shared-files root".into());
-    }
-    let share_rel = clean_http_rel(&entry.install_share_path);
-    if share_rel.is_empty() {
-        return Err("this profile has no extracted install tree (import the ISO with 'Extract entire ISO tree')".into());
-    }
-    let sources = Path::new(&cfg.http_files.root_dir).join(&share_rel).join("sources");
-    let (file, bytes) = ["install.wim", "install.esd"]
-        .iter()
-        .find_map(|name| {
-            std::fs::metadata(sources.join(name))
-                .ok()
-                .filter(|m| m.is_file())
-                .map(|m| (name.to_string(), m.len()))
-        })
-        .ok_or_else(|| "sources\\install.wim was not found in the extracted tree".to_string())?;
-    let remote_path = format!("/{}/sources/{}", share_rel.trim_matches('/'), file);
-    if !is_plain_path(&remote_path) {
-        return Err("the install path contains characters FTP scripting cannot pass safely".into());
-    }
-    let host_part = base
-        .trim()
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .split('/')
-        .next()
-        .unwrap_or("");
-    let host = match host_part.rsplit_once(':') {
-        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
-        _ => host_part,
-    };
-    if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')) {
-        return Err("the server address is not a plain IPv4 address or host name".into());
-    }
-    let mb = (bytes + 1_048_575) / 1_048_576;
-    Ok(FtpStaging {
-        host: host.to_string(),
-        port: cfg.ftp.port,
-        remote_path,
-        file,
-        bytes,
-        mb,
-        // NTFS overhead + safety margin on top of the image itself.
-        stage_mb: mb + 1024,
-        unattend: if has_answer_file(cfg, entry) {
-            " /unattend:X:\\Windows\\System32\\autounattend.xml".to_string()
-        } else {
-            String::new()
-        },
-    })
-}
-
-/// Batch section: stage `install.wim` on a new partition of disk 0 via FTP, then run Setup from it.
-/// Disk 0 is erased automatically only when it has no partitions; otherwise the user must type YES.
-fn ftp_staging_block(p: &FtpStaging) -> String {
-    let template = r##":ftpstage
-setlocal enabledelayedexpansion
-echo.
-echo ------------------------------------------------------------
-echo  No SMB share is configured: using NetBork FTP staging.
-echo  Source  : ftp://@HOST@:@PORT@@RPATH@  (@MB@ MB)
-echo  Staging : a @STGMB@ MB NTFS partition on disk 0
-echo ------------------------------------------------------------
-set TRY=0
-:netwait
-ping -n 1 -w 1000 @HOST@ >nul
-if not errorlevel 1 goto :netok
-set /a TRY+=1
-if !TRY! GEQ 25 goto :netok
-ping -n 2 127.0.0.1 >nul
-goto :netwait
-:netok
-> X:\nb_probe.txt echo select disk 0
->> X:\nb_probe.txt echo list partition
-diskpart /s X:\nb_probe.txt > X:\nb_probe.out 2>&1
-find "Disk 0 is now the selected disk" X:\nb_probe.out >nul
-if errorlevel 1 goto :nodisk
-find "There are no partitions on this disk" X:\nb_probe.out >nul
-if not errorlevel 1 goto :diskblank
-echo.
-echo  Disk 0 already contains partitions:
-type X:\nb_probe.out
-echo.
-echo  WARNING: ALL DATA ON DISK 0 WILL BE ERASED to stage and install Windows.
-set ANS=
-set /p ANS= Type YES to erase disk 0 and continue (anything else cancels):
-if /i not "!ANS!"=="YES" goto :cancel
-:diskblank
-set PT=mbr
-reg query HKLM\System\CurrentControlSet\Control /v PEFirmwareType 2>nul | find "0x2" >nul
-if not errorlevel 1 set PT=gpt
-set SL=
-for %%L in (S T U V W Y) do if not defined SL if not exist %%L:\ set SL=%%L
-if not defined SL goto :noletter
-> X:\nb_part.txt echo select disk 0
->> X:\nb_part.txt echo clean
->> X:\nb_part.txt echo convert !PT!
->> X:\nb_part.txt echo create partition primary size=@STGMB@
->> X:\nb_part.txt echo format fs=ntfs quick label=NBSTAGE
->> X:\nb_part.txt echo assign letter=!SL!
-echo Creating the staging partition (!PT!) ...
-diskpart /s X:\nb_part.txt > X:\nb_part.out 2>&1
-if not exist !SL!:\ goto :partfail
-> X:\nb_ftp.txt echo open @HOST@ @PORT@
->> X:\nb_ftp.txt echo user anonymous netbork@pxe.local
->> X:\nb_ftp.txt echo binary
->> X:\nb_ftp.txt echo lcd !SL!:\
->> X:\nb_ftp.txt echo get @RPATH@ @FILE@
->> X:\nb_ftp.txt echo quit
-del X:\nb_ftp.done 2>nul
-echo Downloading @FILE@ (@MB@ MB) from NetBork - this takes a few minutes ...
-start "NetBork FTP download" /min cmd /c "ftp -n -s:X:\nb_ftp.txt > X:\nb_ftp.log 2>&1 & echo done > X:\nb_ftp.done"
-rem Progress comes from the staging drive free space: directory-entry file sizes are unreliable
-rem while another process is still writing the file.
-call :freemb !SL! FREE0
-set LASTSZ=-1
-set LASTFREE=-1
-set STALL=0
-:ftpwait
-if exist X:\nb_ftp.done goto :ftpdone
-set CUR=
-for %%I in (!SL!:\@FILE@) do set CUR=%%~zI
-if not defined CUR set CUR=0
-call :freemb !SL! FREE1
-set /a USED=FREE0-FREE1
-if !USED! LSS 0 set USED=0
-set /a USEDMB=USED*954/1000
-set CHANGED=1
-if "!CUR!"=="!LASTSZ!" if "!FREE1!"=="!LASTFREE!" set CHANGED=0
-if "!CHANGED!"=="1" (set STALL=0) else (set /a STALL+=1)
-set LASTSZ=!CUR!
-set LASTFREE=!FREE1!
-if !STALL! GEQ 30 goto :ftpstall
-echo   downloaded about !USEDMB! of @MB@ MB
-ping -n 6 127.0.0.1 >nul
-goto :ftpwait
-:ftpdone
-dir /-c !SL!:\@FILE@ 2>nul | find "@BYTES@" >nul
-if errorlevel 1 goto :ftpfail
-echo Download complete. Starting Windows Setup ...
-if exist X:\setup.exe (
-    X:\setup.exe /installfrom:!SL!:\@FILE@@UNATTEND@
-    goto :eof
-)
-X:\sources\setup.exe /installfrom:!SL!:\@FILE@@UNATTEND@
-goto :eof
-:nodisk
-echo.
-echo [ERROR] Windows PE sees no disk 0. The machine may use a storage controller Windows PE has no driver for.
-goto :shell
-:noletter
-echo [ERROR] No free drive letter for the staging partition.
-goto :shell
-:partfail
-echo.
-echo [ERROR] Could not create the staging partition (disk too small?). diskpart said:
-type X:\nb_part.out
-goto :shell
-:ftpstall
-echo.
-echo [ERROR] The download stalled: no data for about 70 seconds. FTP log:
-type X:\nb_ftp.log
-echo If the log shows 425 or Data connection failed, a firewall is blocking active FTP between this PC and NetBork.
-goto :shell
-:ftpfail
-echo.
-echo [ERROR] The download failed or is incomplete (expected @BYTES@ bytes). Staged files:
-dir !SL!:\
-echo FTP log:
-type X:\nb_ftp.log
-goto :shell
-:cancel
-echo Cancelled. Disk 0 was not changed.
-goto :shell
-:freemb
-set "_F="
-for /f "tokens=3" %%A in ('dir /-c %1:\ ^| find "bytes free"') do set "_F=%%A"
-if not defined _F set "_F=0"
-set "_M=!_F:~0,-6!"
-if not defined _M set "_M=0"
-set "%2=!_M!"
-goto :eof
-"##;
-    template
-        .replace("@HOST@", &p.host)
-        .replace("@PORT@", &p.port.to_string())
-        .replace("@RPATH@", &p.remote_path)
-        .replace("@FILE@", &p.file)
-        .replace("@BYTES@", &p.bytes.to_string())
-        .replace("@MB@", &p.mb.to_string())
-        .replace("@STGMB@", &p.stage_mb.to_string())
-        .replace("@UNATTEND@", &p.unattend)
-}
-
-/// Escapes text for an unquoted `echo` in a .cmd file (metacharacters + `%` expansion).
-fn cmd_echo(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '^' | '&' | '|' | '<' | '>' | '(' | ')' => {
-                out.push('^');
-                out.push(c);
-            }
-            '%' => out.push_str("%%"),
-            '\r' | '\n' => {}
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// Escapes text placed inside double quotes in a .cmd file (only `%` expands there; `"` can't be nested).
-fn cmd_quoted(s: &str) -> String {
-    s.replace('"', "").replace('%', "%%").replace(['\r', '\n'], "")
+/// The answer file generated from the unattended-install form for one firmware layout.
+pub fn winpe_generated_answer_file(cfg: &AppConfig, entry_id: &str, layout: Layout) -> Option<AnswerFile> {
+    let entry = cfg.netboot.entries.iter().find(|e| e.id == entry_id)?;
+    (answer_source(cfg, entry)? == AnswerSource::Form).then(|| build_answer_file(&entry.unattend, layout))
 }
 
 fn sanitize_label(id: &str) -> String {
@@ -1017,6 +719,7 @@ pub fn import_iso_image(
             smb_share: String::new(),
             smb_user: String::new(),
             smb_password: String::new(),
+            unattend: UnattendForm::default(),
         }
     } else {
         let k_rel = inspection
@@ -1067,6 +770,7 @@ pub fn import_iso_image(
             smb_share: String::new(),
             smb_user: String::new(),
             smb_password: String::new(),
+            unattend: UnattendForm::default(),
         }
     };
 

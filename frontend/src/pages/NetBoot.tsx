@@ -24,7 +24,9 @@ import type {
   NetBootEntry,
   NetBootOsType,
   OverviewResponse,
+  UnattendForm,
 } from '../types';
+import UnattendWizard from '../components/UnattendWizard';
 import { useTasks } from '../tasks';
 import {
   JobProgressCard,
@@ -40,6 +42,39 @@ interface Props {
   onRefresh: () => void;
   notify: (kind: 'ok' | 'err', text: string) => void;
 }
+
+/** Mirrors `UnattendForm::default()` in src/config.rs. */
+const defaultUnattend = (): UnattendForm => ({
+  enabled: false,
+  ui_language: 'en-US',
+  input_locale: 'en-US',
+  system_locale: 'en-US',
+  user_locale: 'en-US',
+  time_zone: 'UTC',
+  image_name: '',
+  image_index: 0,
+  product_key: '',
+  computer_name: '*',
+  owner: '',
+  organization: '',
+  username: 'admin',
+  password: '',
+  administrator: true,
+  autologon: true,
+  autologon_count: 1,
+  skip_oobe: true,
+  network_location: 'Home',
+  enable_rdp: false,
+  first_logon_commands: [],
+  partition_mode: 'interactive',
+  target_disk: 0,
+  windows_size_gb: 0,
+  windows_label: 'Windows',
+  efi_size_mb: 260,
+  reserved_size_mb: 500,
+  force_wipe: false,
+  remove_staging_after_install: true,
+});
 
 const EMPTY_ENTRY: NetBootEntry = {
   id: '',
@@ -63,6 +98,7 @@ const EMPTY_ENTRY: NetBootEntry = {
   smb_share: '',
   smb_user: '',
   smb_password: '',
+  unattend: defaultUnattend(),
 };
 
 export default function NetBootPage({ onRefresh, notify }: Props) {
@@ -808,21 +844,36 @@ export default function NetBootPage({ onRefresh, notify }: Props) {
                         />
                         Inject dynamic winpeshl.ini + startnet.cmd into WinPE RAM disk automatically
                       </label>
-                      <label className="sm:col-span-2 space-y-1">
-                        <span className="text-slate-400">
-                          Optional autounattend.xml override. Leave empty to use the ISO's own
-                          autounattend.xml automatically (if it has one)
-                        </span>
-                        <textarea
-                          rows={4}
-                          value={editing.autounattend_xml}
-                          onChange={(e) =>
-                            setEditing({ ...editing, autounattend_xml: e.target.value })
-                          }
-                          placeholder="<!-- Optional Windows Unattended Answer File XML -->"
-                          className="w-full bg-[#070b14] border border-slate-700 rounded-lg p-2.5 text-slate-200"
-                        />
-                      </label>
+                      <UnattendWizard
+                        value={editing.unattend ?? defaultUnattend()}
+                        onChange={(u) => setEditing({ ...editing, unattend: u })}
+                        entryId={cfg.entries.some((x) => x.id === editing.id) ? editing.id : ''}
+                        rawOverride={editing.autounattend_xml}
+                        smbShare={editing.smb_share ?? ''}
+                      />
+                      <details
+                        className="sm:col-span-2 font-sans text-slate-300"
+                        open={editing.autounattend_xml.trim() !== ''}
+                      >
+                        <summary className="cursor-pointer text-slate-400 hover:text-white">
+                          Advanced: raw autounattend.xml override
+                        </summary>
+                        <label className="block space-y-1 mt-2">
+                          <span className="text-slate-400">
+                            Paste a complete answer file to use verbatim. It beats both the form above
+                            and the ISO's own autounattend.xml. Leave empty to use those.
+                          </span>
+                          <textarea
+                            rows={4}
+                            value={editing.autounattend_xml}
+                            onChange={(e) =>
+                              setEditing({ ...editing, autounattend_xml: e.target.value })
+                            }
+                            placeholder="<!-- Optional Windows Unattended Answer File XML -->"
+                            className="w-full bg-[#070b14] border border-slate-700 rounded-lg p-2.5 font-mono text-slate-200"
+                          />
+                        </label>
+                      </details>
                     </>
                   )}
                 </div>

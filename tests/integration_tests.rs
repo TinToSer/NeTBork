@@ -1072,6 +1072,26 @@ fn test_iso_import_cancellation_cleans_up_partial_extraction() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// `setup.exe` is only a launcher that can return while the real Setup keeps running. If startnet.cmd
+/// ended right after it, winpeshl would exit and Windows PE would reboot in the middle of the install
+/// (observed in QEMU: image apply cut off, no boot files, "An operating system wasn't found").
+fn assert_stays_alive_after_setup(script: &str) {
+    let lines: Vec<&str> = script.lines().collect();
+    let mut launches = 0;
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim_start().to_ascii_lowercase();
+        let is_launch = ["z:\\setup.exe", "z:\\sources\\setup.exe", "x:\\setup.exe", "x:\\sources\\setup.exe"]
+            .iter()
+            .any(|p| t.starts_with(p));
+        if is_launch {
+            launches += 1;
+            let next = lines.get(i + 1).copied().unwrap_or("");
+            assert!(next.contains("goto :setupkeep"), "script ends after launching Setup ({}): next line {:?}", l, next);
+        }
+    }
+    assert!(launches > 0, "no Setup launch line found");
+}
+
 #[test]
 fn test_winpe_startnet_prefers_smb_share_and_escapes_cmd_metacharacters() {
     let mut cfg = AppConfig::default_with_ip(Ipv4Addr::new(192, 168, 1, 10));
@@ -1107,6 +1127,7 @@ fn test_winpe_startnet_prefers_smb_share_and_escapes_cmd_metacharacters() {
         .expect("SMB net use line");
     assert!(smb_at < smb.find(":mapped").unwrap() + 400, "SMB mapping belongs to the main flow");
     assert!(smb.contains("Z:\\sources\\setup.exe"));
+    assert_stays_alive_after_setup(&smb);
     assert!(smb.contains("\r\n"), "WinPE scripts must use CRLF line endings");
     assert!(!smb.replace("\r\n", "").contains('\n'), "mixed line endings");
 }
@@ -1149,6 +1170,11 @@ fn test_winpe_ftp_staging_script_downloads_install_wim_then_runs_setup() {
     // Exact byte-count verification (3 MiB + 17) and a staging partition = image MB + 1 GiB slack.
     assert!(s.contains(&format!("find \"{}\"", 3 * 1024 * 1024 + 17)), "exact byte-count verification");
     assert!(s.contains(":freemb") && s.contains("bytes free"), "progress must not depend on file size");
+    // `dir` of an empty drive prints no "bytes free" line, so a marker file must exist before the
+    // first free-space measurement.
+    let marker = s.find("nb_marker.tmp echo staging").expect("marker file written before measuring");
+    assert!(marker < s.find("call :freemb !SL! FREE0").unwrap(), "marker must precede the baseline");
+    assert!(s.contains("about 3 minutes"), "stall message must match the 30 x ~6 s allowance");
     assert!(s.contains("create partition primary size=1028"), "{}", s);
     assert!(s.contains("format fs=ntfs quick label=NBSTAGE"));
 
@@ -1163,6 +1189,10 @@ fn test_winpe_ftp_staging_script_downloads_install_wim_then_runs_setup() {
     // BIOS vs UEFI partition style, then Setup from the staged image.
     assert!(s.contains("PEFirmwareType") && s.contains("set PT=gpt"));
     assert!(s.contains("X:\\setup.exe /installfrom:!SL!:\\install.wim"));
+    // setup.exe is only a launcher: if the script ended right after it, winpeshl would exit and WinPE
+    // would reboot in the middle of the image apply (seen in QEMU: no boot files, "OS wasn't found").
+    assert_stays_alive_after_setup(&s);
+    assert!(s.contains("\r\n:setupkeep\r\n") && s[s.find(":setupkeep").unwrap()..].contains("cmd.exe"));
     // Only tools that exist in the Windows 10 Setup image are used.
     for missing in ["choice ", "findstr", "timeout ", "curl", "powershell", "bitsadmin", "certutil"] {
         assert!(!s.to_lowercase().contains(missing), "script uses '{}', absent from WinPE", missing);
@@ -1446,4 +1476,474 @@ async fn test_http_serves_the_iso_answer_file_as_raw_bytes() {
     let _ = sd_tx.send(true);
     let _ = h.await;
     let _ = std::fs::remove_dir_all(base);
+}
+
+// ============================================================================
+// Unattended-install form: generated answer files, disk layout, WIM edition list.
+// ============================================================================
+
+mod unattend_form {
+    use super::*;
+    use netbork::config::{UnattendForm, UnattendPartitionMode};
+    use netbork::protocols::unattend::{
+        build_answer_file, parse_wim_xml, read_wim_images, Layout, MAX_LOGON_COMMAND_CHARS,
+    };
+
+    fn node<'a, 'b>(n: roxmltree::Node<'a, 'b>, path: &[&str]) -> Option<roxmltree::Node<'a, 'b>> {
+        let mut cur = n;
+        for name in path {
+            cur = cur.children().find(|c| c.is_element() && c.tag_name().name() == *name)?;
+        }
+        Some(cur)
+    }
+
+    fn text<'a>(n: roxmltree::Node<'a, '_>, path: &[&str]) -> String {
+        node(n, path).and_then(|x| x.text()).unwrap_or("").to_string()
+    }
+
+    fn component<'a, 'b>(
+        doc: &'a roxmltree::Document<'b>,
+        pass: &str,
+        name: &str,
+    ) -> roxmltree::Node<'a, 'b> {
+        doc.root_element()
+            .children()
+            .filter(|c| c.is_element() && c.tag_name().name() == "settings" && c.attribute("pass") == Some(pass))
+            .flat_map(|s| s.children())
+            .find(|c| c.is_element() && c.attribute("name") == Some(name))
+            .unwrap_or_else(|| panic!("component {} missing in pass {}", name, pass))
+    }
+
+    fn full_form() -> UnattendForm {
+        UnattendForm {
+            enabled: true,
+            ui_language: "de-DE".into(),
+            input_locale: "de-DE".into(),
+            system_locale: "de-DE".into(),
+            user_locale: "de-DE".into(),
+            time_zone: "W. Europe Standard Time".into(),
+            image_name: "Windows 10 Pro".into(),
+            product_key: "vk7jg-nphtm-c97jm-9mpgt-3v66t".into(),
+            computer_name: "LAB-PC-01".into(),
+            owner: "A & B <Corp>".into(),
+            organization: "Lab \"Org\"".into(),
+            username: "Admin".into(),
+            password: "p<a>&ss\"w'rd".into(),
+            administrator: true,
+            autologon: true,
+            autologon_count: 3,
+            skip_oobe: true,
+            network_location: "Work".into(),
+            enable_rdp: true,
+            first_logon_commands: vec!["cmd /c echo hi & echo there".into(), "   ".into()],
+            partition_mode: UnattendPartitionMode::WipeDisk,
+            target_disk: 1,
+            ..UnattendForm::default()
+        }
+    }
+
+    #[test]
+    fn generated_answer_file_is_valid_xml_with_every_form_value() {
+        let form = full_form();
+        for (layout, part_id) in [(Layout::Gpt, "3"), (Layout::Mbr, "2")] {
+            let a = build_answer_file(&form, layout);
+            assert!(a.warnings.is_empty(), "{:?}", a.warnings);
+            let doc = roxmltree::Document::parse(&a.xml).expect("answer file must be well-formed XML");
+            assert_eq!(doc.root_element().tag_name().namespace(), Some("urn:schemas-microsoft-com:unattend"));
+
+            // windowsPE: locale, key, edition and the partition to install into
+            let intl = component(&doc, "windowsPE", "Microsoft-Windows-International-Core-WinPE");
+            assert_eq!(text(intl, &["SetupUILanguage", "UILanguage"]), "de-DE");
+            assert_eq!(text(intl, &["InputLocale"]), "de-DE");
+            let setup = component(&doc, "windowsPE", "Microsoft-Windows-Setup");
+            assert_eq!(text(setup, &["UserData", "ProductKey", "Key"]), "VK7JG-NPHTM-C97JM-9MPGT-3V66T");
+            assert_eq!(text(setup, &["UserData", "AcceptEula"]), "true");
+            assert_eq!(text(setup, &["UserData", "FullName"]), "A & B <Corp>");
+            assert_eq!(text(setup, &["UserData", "Organization"]), "Lab \"Org\"");
+            let md = node(setup, &["ImageInstall", "OSImage", "InstallFrom", "MetaData"]).unwrap();
+            assert_eq!(text(md, &["Key"]), "/IMAGE/NAME");
+            assert_eq!(text(md, &["Value"]), "Windows 10 Pro");
+            let install_to = node(setup, &["ImageInstall", "OSImage", "InstallTo"]).unwrap();
+            assert_eq!(text(install_to, &["DiskID"]), "1");
+            assert_eq!(text(install_to, &["PartitionID"]), part_id, "{:?} layout", layout);
+            assert!(
+                !a.xml.contains("DiskConfiguration"),
+                "partitioning belongs to the boot script (it must not wipe the staging partition)"
+            );
+
+            // specialize: computer name + time zone
+            let spec = component(&doc, "specialize", "Microsoft-Windows-Shell-Setup");
+            assert_eq!(text(spec, &["ComputerName"]), "LAB-PC-01");
+            assert_eq!(text(spec, &["TimeZone"]), "W. Europe Standard Time");
+
+            // oobeSystem: account, autologon, OOBE, first-logon commands
+            let shell = component(&doc, "oobeSystem", "Microsoft-Windows-Shell-Setup");
+            let acct = node(shell, &["UserAccounts", "LocalAccounts", "LocalAccount"]).unwrap();
+            assert_eq!(text(acct, &["Name"]), "Admin");
+            assert_eq!(text(acct, &["Group"]), "Administrators");
+            assert_eq!(text(acct, &["Password", "Value"]), "p<a>&ss\"w'rd", "escaping must round-trip");
+            assert_eq!(text(shell, &["AutoLogon", "Enabled"]), "true");
+            assert_eq!(text(shell, &["AutoLogon", "LogonCount"]), "3");
+            assert_eq!(text(shell, &["OOBE", "NetworkLocation"]), "Work");
+            assert_eq!(text(shell, &["OOBE", "HideLocalAccountScreen"]), "true");
+
+            let cmds: Vec<(String, String)> = node(shell, &["FirstLogonCommands"])
+                .unwrap()
+                .children()
+                .filter(|c| c.is_element())
+                .map(|c| (text(c, &["Order"]), text(c, &["CommandLine"])))
+                .collect();
+            let orders: Vec<&str> = cmds.iter().map(|(o, _)| o.as_str()).collect();
+            assert_eq!(orders, ["1", "2", "3", "4"], "blank custom commands are dropped, order is sequential");
+            assert!(cmds[0].1.contains("fDenyTSConnections"));
+            assert!(cmds[1].1.contains("remote desktop"));
+            assert!(cmds[2].1.contains("NBSTAGE") && cmds[2].1.contains("Resize-Partition"));
+            assert_eq!(cmds[3].1, "cmd /c echo hi & echo there");
+            // Windows stores each command in a RunOnce value and silently skips values over 259
+            // characters (verified: 250 run, 270 do not). NetBork's own commands must stay below.
+            for (i, (_, line)) in cmds.iter().enumerate() {
+                assert!(
+                    line.chars().count() <= MAX_LOGON_COMMAND_CHARS,
+                    "generated command {} is {} chars: {}",
+                    i + 1,
+                    line.chars().count(),
+                    line
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn over_long_first_logon_commands_are_reported() {
+        let mut f = full_form();
+        f.first_logon_commands = vec!["cmd /c echo ok".into(), format!("cmd /c echo {}", "x".repeat(300))];
+        let a = build_answer_file(&f, Layout::Mbr);
+        let w: Vec<&String> = a.warnings.iter().filter(|w| w.contains("silently skips")).collect();
+        assert_eq!(w.len(), 1, "only the long command is reported: {:?}", a.warnings);
+        assert!(w[0].contains("command 2") && w[0].contains("259"), "{}", w[0]);
+
+        let mut f = full_form();
+        f.first_logon_commands = vec![format!("cmd /c echo {}", "y".repeat(240))];
+        assert!(build_answer_file(&f, Layout::Gpt).warnings.iter().all(|w| !w.contains("silently skips")));
+    }
+
+    #[test]
+    fn interactive_partitioning_and_other_variants() {
+        // Interactive disk: no InstallTo, no staging cleanup; edition by index when no name is given.
+        let mut f = full_form();
+        f.partition_mode = UnattendPartitionMode::Interactive;
+        f.image_name.clear();
+        f.image_index = 2;
+        f.enable_rdp = false;
+        f.first_logon_commands.clear();
+        let a = build_answer_file(&f, Layout::Gpt);
+        let doc = roxmltree::Document::parse(&a.xml).unwrap();
+        let setup = component(&doc, "windowsPE", "Microsoft-Windows-Setup");
+        assert!(node(setup, &["ImageInstall", "OSImage", "InstallTo"]).is_none());
+        let md = node(setup, &["ImageInstall", "OSImage", "InstallFrom", "MetaData"]).unwrap();
+        assert_eq!((text(md, &["Key"]), text(md, &["Value"])), ("/IMAGE/INDEX".into(), "2".into()));
+        let shell = component(&doc, "oobeSystem", "Microsoft-Windows-Shell-Setup");
+        assert!(node(shell, &["FirstLogonCommands"]).is_none(), "nothing to run at first logon");
+
+        // No edition, no key, no autologon, standard user.
+        let mut f = UnattendForm::default();
+        f.enabled = true;
+        f.administrator = false;
+        f.autologon = false;
+        f.skip_oobe = false;
+        let a = build_answer_file(&f, Layout::Mbr);
+        let doc = roxmltree::Document::parse(&a.xml).unwrap();
+        let setup = component(&doc, "windowsPE", "Microsoft-Windows-Setup");
+        assert!(node(setup, &["ImageInstall"]).is_none());
+        // Real Setup rejects a <UserData> with no <ProductKey>/<Key> ("cannot read the <ProductKey>
+        // setting"); an empty <Key/> + WillShowUI=OnError is the verified keyless form.
+        let pk = node(setup, &["UserData", "ProductKey"]).expect("keyless answer file still needs <ProductKey>");
+        assert!(node(pk, &["Key"]).is_some(), "<Key/> must be present even without a key");
+        assert_eq!(text(pk, &["Key"]), "");
+        assert_eq!(text(pk, &["WillShowUI"]), "OnError");
+        let shell = component(&doc, "oobeSystem", "Microsoft-Windows-Shell-Setup");
+        assert!(node(shell, &["AutoLogon"]).is_none() && node(shell, &["OOBE"]).is_none());
+        assert_eq!(text(node(shell, &["UserAccounts", "LocalAccounts", "LocalAccount"]).unwrap(), &["Group"]), "Users");
+
+        // Bad input is repaired or dropped, never emitted raw, and reported.
+        let mut f = UnattendForm::default();
+        f.enabled = true;
+        f.product_key = "not-a-key".into();
+        f.username = "bad/name:*".into();
+        f.computer_name = "lab_pc!".into();
+        let a = build_answer_file(&f, Layout::Gpt);
+        let doc = roxmltree::Document::parse(&a.xml).unwrap();
+        assert!(a.warnings.iter().any(|w| w.contains("Product key")));
+        assert!(a.warnings.iter().any(|w| w.contains("Account name")));
+        let setup = component(&doc, "windowsPE", "Microsoft-Windows-Setup");
+        assert_eq!(text(node(setup, &["UserData", "ProductKey"]).unwrap(), &["Key"]), "", "bad key is dropped, element stays");
+        let shell = component(&doc, "oobeSystem", "Microsoft-Windows-Shell-Setup");
+        assert_eq!(text(node(shell, &["UserAccounts", "LocalAccounts", "LocalAccount"]).unwrap(), &["Name"]), "badname");
+        assert_eq!(text(component(&doc, "specialize", "Microsoft-Windows-Shell-Setup"), &["ComputerName"]), "labpc");
+    }
+
+    fn put_wim(path: &std::path::Path, xml: &str, flags: u8) {
+        let utf16: Vec<u8> = std::iter::once(0xFEFFu16)
+            .chain(xml.encode_utf16())
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let mut header = vec![0u8; 208];
+        header[0..8].copy_from_slice(b"MSWIM\0\0\0");
+        let size_flags = (utf16.len() as u64) | ((flags as u64) << 56);
+        header[72..80].copy_from_slice(&size_flags.to_le_bytes());
+        header[80..88].copy_from_slice(&208u64.to_le_bytes());
+        header[88..96].copy_from_slice(&(utf16.len() as u64).to_le_bytes());
+        let mut file = header;
+        file.extend_from_slice(&utf16);
+        std::fs::write(path, file).unwrap();
+    }
+
+    const WIM_XML: &str = "<WIM><TOTALBYTES>999</TOTALBYTES>\
+        <IMAGE INDEX=\"1\"><NAME>Windows 10 Home</NAME><DESCRIPTION>Home &amp; Student</DESCRIPTION>\
+        <WINDOWS><EDITIONID>Core</EDITIONID></WINDOWS><TOTALBYTES>111</TOTALBYTES></IMAGE>\
+        <IMAGE INDEX=\"2\"><NAME>Windows 10 Pro</NAME><DESCRIPTION>Windows 10 Pro</DESCRIPTION>\
+        <WINDOWS><EDITIONID>Professional</EDITIONID></WINDOWS><TOTALBYTES>222</TOTALBYTES></IMAGE></WIM>";
+
+    #[test]
+    fn wim_header_reader_lists_editions_without_touching_image_data() {
+        let dir = temp_test_dir("wim-reader");
+        let wim = dir.join("install.wim");
+        put_wim(&wim, WIM_XML, 0);
+        let images = read_wim_images(&wim).unwrap();
+        assert_eq!(images.len(), 2);
+        assert_eq!((images[0].index, images[0].name.as_str()), (1, "Windows 10 Home"));
+        assert_eq!(images[0].description, "Home & Student", "entities are decoded");
+        assert_eq!(images[0].edition_id, "Core");
+        assert_eq!((images[1].index, images[1].total_bytes), (2, 222));
+        assert_eq!(parse_wim_xml(WIM_XML), images);
+
+        // Not a WIM, and a WIM whose metadata is compressed (unsupported): clear errors, no panic.
+        let junk = dir.join("junk.wim");
+        std::fs::write(&junk, vec![0u8; 400]).unwrap();
+        assert!(read_wim_images(&junk).unwrap_err().to_string().contains("not a WIM"));
+        let packed = dir.join("packed.wim");
+        put_wim(&packed, WIM_XML, 0x04);
+        assert!(read_wim_images(&packed).unwrap_err().to_string().contains("compressed"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn form_cfg(name: &str) -> (PathBuf, AppConfig) {
+        let (base, mut cfg) = ftp_staging_cfg(name);
+        let e = cfg.netboot.entries.iter_mut().find(|e| e.id == "windows-winpe").unwrap();
+        e.unattend = UnattendForm {
+            enabled: true,
+            partition_mode: UnattendPartitionMode::WipeDisk,
+            image_name: "Windows 10 Pro".into(),
+            ..UnattendForm::default()
+        };
+        (base, cfg)
+    }
+
+    fn script(cfg: &AppConfig) -> String {
+        generate_winpe_virtual_file(cfg, "windows-winpe", "startnet.cmd").unwrap()
+    }
+
+    fn pos(s: &str, needle: &str) -> usize {
+        s.find(needle).unwrap_or_else(|| panic!("script is missing: {}", needle))
+    }
+
+    #[test]
+    fn wipe_disk_mode_builds_the_full_layout_with_staging_at_the_end() {
+        let (base, mut cfg) = form_cfg("form-wipe");
+        let s = script(&cfg);
+        let stage_mb = 4 + 1024; // 3 MiB + 17 B image -> 4 MB, + 1 GiB
+        assert!(s.contains("set PT=mbr") && s.contains("PEFirmwareType"));
+
+        // Safety gate first (blank disk or YES), only then clean.
+        assert!(pos(&s, "find \"There are no partitions on this disk\"") < pos(&s, "set /p ANS="));
+        assert!(pos(&s, "if /i not \"!ANS!\"==\"YES\" goto :cancel") < pos(&s, "echo clean"));
+
+        // UEFI/GPT layout: EFI, MSR, Windows (rest of disk), then staging carved off the END.
+        let order = [
+            "echo convert gpt",
+            "echo create partition efi size=260",
+            "echo format fs=fat32 quick label=\"System\"",
+            "echo create partition msr size=16",
+            "echo create partition primary\r\n",
+            "echo format fs=ntfs quick label=\"Windows\"",
+            "echo assign letter=!WL!",
+            &format!("echo shrink desired={}", stage_mb),
+            &format!("echo create partition primary size={}", stage_mb),
+            "echo format fs=ntfs quick label=NBSTAGE",
+            "echo assign letter=!SL!",
+        ];
+        let gpt_at = pos(&s, "\r\n:ftpgpt\r\n");
+        let mut last = gpt_at;
+        for step in order {
+            let at = s[last..].find(step).unwrap_or_else(|| panic!("GPT step out of order/missing: {}", step)) + last;
+            last = at;
+        }
+        // BIOS/MBR layout: System Reserved (active), Windows, staging.
+        let mbr = &s[pos(&s, "\r\n:ftpmbr\r\n")..pos(&s, "\r\n:ftprun\r\n")];
+        for step in [
+            "echo convert mbr",
+            "echo create partition primary size=500",
+            "echo format fs=ntfs quick label=\"System Reserved\"",
+            "echo active",
+            "echo shrink desired=",
+            "label=NBSTAGE",
+        ] {
+            assert!(mbr.contains(step), "MBR layout missing: {}", step);
+        }
+        assert!(!mbr.contains("efi") && !mbr.contains("msr"));
+
+        // The generated answer file (not Setup) is told which partition to use; Setup gets the right variant.
+        assert!(s.contains("/installfrom:!SL!:\\install.wim /unattend:X:\\Windows\\System32\\autounattend-%PT%.xml"));
+        assert!(s.contains("Disk layout:"), "layout is shown before the download starts");
+
+        // Explicit Windows size: no shrink; the Windows partition has that size and staging follows.
+        cfg.netboot.entries.iter_mut().find(|e| e.id == "windows-winpe").unwrap().unattend.windows_size_gb = 80;
+        let sized = script(&cfg);
+        assert!(sized.contains("echo create partition primary size=81920"));
+        assert!(!sized.contains("shrink desired"));
+
+        // force_wipe removes the confirmation prompt but never the blank-disk probe.
+        cfg.netboot.entries.iter_mut().find(|e| e.id == "windows-winpe").unwrap().unattend.force_wipe = true;
+        let forced = script(&cfg);
+        assert!(!forced.contains("set /p ANS=") && forced.contains("erased automatically"));
+        assert!(forced.contains("is now the selected disk"));
+
+        // A custom label and target disk are carried through (label sanitised for diskpart).
+        {
+            let u = &mut cfg.netboot.entries.iter_mut().find(|e| e.id == "windows-winpe").unwrap().unattend;
+            u.target_disk = 2;
+            u.windows_label = "My \"OS\"; & co".into();
+        }
+        let custom = script(&cfg);
+        assert!(custom.contains("set TD=2"));
+        assert!(custom.contains("label=\"My OS  co\""), "label must be sanitised: {}", custom);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn form_modes_that_must_not_touch_the_disk_layout() {
+        // Interactive partitioning: only the staging partition is created, exactly as before.
+        let (base, mut cfg) = form_cfg("form-interactive");
+        cfg.netboot.entries.iter_mut().find(|e| e.id == "windows-winpe").unwrap().unattend.partition_mode =
+            UnattendPartitionMode::Interactive;
+        let s = script(&cfg);
+        assert!(!s.contains("create partition efi") && !s.contains("create partition msr") && !s.contains("shrink"));
+        assert!(s.contains("label=NBSTAGE") && s.contains("autounattend-%PT%.xml"));
+
+        // An explicit raw override beats the form: no per-layout files, no automatic layout.
+        cfg.netboot.entries.iter_mut().find(|e| e.id == "windows-winpe").unwrap().autounattend_xml = "<unattend/>".into();
+        cfg.netboot.entries.iter_mut().find(|e| e.id == "windows-winpe").unwrap().unattend.partition_mode =
+            UnattendPartitionMode::WipeDisk;
+        let o = script(&cfg);
+        assert!(!o.contains("create partition efi") && !o.contains("autounattend-%PT%"));
+        assert!(o.contains("/unattend:X:\\Windows\\System32\\autounattend.xml"));
+        let entry_script = generate_entry_script(&cfg, "windows-winpe").unwrap();
+        assert!(entry_script.contains("winpe/windows-winpe/autounattend.xml autounattend.xml"));
+        assert!(!entry_script.contains("autounattend-gpt.xml"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn smb_flow_lays_out_the_disk_without_a_staging_partition() {
+        let (base, mut cfg) = form_cfg("form-smb");
+        cfg.netboot.entries.iter_mut().find(|e| e.id == "windows-winpe").unwrap().smb_share = "\\\\10.0.0.5\\win".into();
+        let s = script(&cfg);
+        let smb = &s[pos(&s, "\r\n:smbdisk\r\n")..pos(&s, "\r\n:ftpstage\r\n").min(s.len())];
+        assert!(smb.contains("set TD=0") && smb.contains("echo create partition efi size=260"));
+        assert!(!smb.contains("NBSTAGE") && !smb.contains("shrink"), "no staging needed with a network share");
+        assert!(smb.contains("goto :smblaunch"));
+        assert!(pos(&s, ":mapped") < pos(&s, "goto :smbdisk"), "layout happens after the share is mapped");
+        assert!(s.contains("Z:\\setup.exe /unattend:X:\\Windows\\System32\\autounattend-%PT%.xml"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn entry_script_injects_one_generated_file_per_layout() {
+        let (base, cfg) = form_cfg("form-inject");
+        let e = generate_entry_script(&cfg, "windows-winpe").unwrap();
+        for tag in ["gpt", "mbr"] {
+            assert!(e.contains(&format!(
+                "initrd --name autounattend-{t}.xml ${{base}}/netboot/winpe/windows-winpe/autounattend-{t}.xml autounattend-{t}.xml",
+                t = tag
+            )));
+        }
+        assert!(!e.contains("autounattend.xml autounattend.xml"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn http_serves_generated_answer_files_and_the_info_api_reports_the_iso() {
+        let (base, state) = make_test_state("form-http");
+        let (port, root) = {
+            let mut cfg = state.config.write().await;
+            let e = cfg.netboot.entries.iter_mut().find(|e| e.id == "windows-winpe").unwrap();
+            e.install_share_path = "netboot/images/w".into();
+            e.unattend = UnattendForm {
+                enabled: true,
+                partition_mode: UnattendPartitionMode::WipeDisk,
+                image_name: "Windows 10 Pro".into(),
+                ..UnattendForm::default()
+            };
+            (cfg.http_files.port, PathBuf::from(&cfg.http_files.root_dir))
+        };
+        let sources = root.join("netboot/images/w/sources");
+        std::fs::create_dir_all(&sources).unwrap();
+        put_wim(&sources.join("install.wim"), WIM_XML, 0);
+
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let st = state.clone();
+        let h = tokio::spawn(async move { run_http_server(st, false, sd_rx).await.unwrap() });
+        let ui_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ui = format!("http://{}", ui_listener.local_addr().unwrap());
+        let router = netbork::web::build_web_router(state.clone());
+        let ui_srv = tokio::spawn(async move { axum::serve(ui_listener, router).await.unwrap() });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let client = reqwest::Client::new();
+
+        // Per-layout generated files: Windows partition 3 on GPT, 2 on MBR.
+        for (tag, part) in [("gpt", "3"), ("mbr", "2")] {
+            let url = format!("http://127.0.0.1:{}/netboot/winpe/windows-winpe/autounattend-{}.xml", port, tag);
+            let body = client.get(&url).send().await.unwrap().text().await.unwrap();
+            let doc = roxmltree::Document::parse(&body).unwrap();
+            let setup = component(&doc, "windowsPE", "Microsoft-Windows-Setup");
+            assert_eq!(text(node(setup, &["ImageInstall", "OSImage", "InstallTo"]).unwrap(), &["PartitionID"]), part);
+        }
+        // The plain name is not served while the form is the active source (variants are used instead).
+        let plain = format!("http://127.0.0.1:{}/netboot/winpe/windows-winpe/autounattend.xml", port);
+        assert_eq!(client.get(&plain).send().await.unwrap().status(), 404);
+        // Unknown layouts are rejected.
+        let bogus = format!("http://127.0.0.1:{}/netboot/winpe/windows-winpe/autounattend-evil.xml", port);
+        assert_eq!(client.get(&bogus).send().await.unwrap().status(), 404);
+
+        // Info API: editions from the real WIM header, active source, FTP readiness.
+        let info = get_json(&client, &format!("{}/api/netboot/entries/windows-winpe/windows-info", ui)).await;
+        assert_eq!(info["images"].as_array().unwrap().len(), 2);
+        assert_eq!(info["images"][1]["name"], "Windows 10 Pro");
+        assert_eq!(info["install_image"]["file"], "install.wim");
+        assert_eq!(info["active_answer_source"], "form");
+        assert_eq!(info["iso_answer_file"], false);
+
+        // Preview API returns both layouts without saving anything.
+        let req = serde_json::json!({ "form": UnattendForm { enabled: true, ..UnattendForm::default() } });
+        let prev: serde_json::Value = serde_json::from_slice(
+            &client
+                .post(format!("{}/api/netboot/unattend/preview", ui))
+                .header("content-type", "application/json")
+                .body(req.to_string())
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(roxmltree::Document::parse(prev["gpt"]["xml"].as_str().unwrap()).is_ok());
+        assert_eq!(prev["mbr"]["windows_partition_id"], 2);
+
+        let _ = sd_tx.send(true);
+        ui_srv.abort();
+        let _ = h.await;
+        let _ = std::fs::remove_dir_all(base);
+    }
 }

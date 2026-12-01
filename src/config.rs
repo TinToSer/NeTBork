@@ -225,6 +225,101 @@ pub struct NetBootEntry {
     pub smb_user: String,
     #[serde(default)]
     pub smb_password: String,
+    /// Unattended-install wizard (generated answer file + disk layout) for Windows Setup profiles.
+    #[serde(default)]
+    pub unattend: UnattendForm,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UnattendPartitionMode {
+    /// Setup shows its normal disk page.
+    #[default]
+    Interactive,
+    /// NetBork erases the target disk and creates the layout itself (diskpart), then Setup installs
+    /// into the Windows partition without asking.
+    WipeDisk,
+}
+
+/// Everything the "unattended install" form can set. Every field has a safe default so older
+/// configuration files keep loading. When `enabled`, NetBork generates the answer file (one per
+/// firmware type, because the Windows partition number differs between GPT and MBR layouts).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct UnattendForm {
+    pub enabled: bool,
+    // Regional
+    pub ui_language: String,
+    pub input_locale: String,
+    pub system_locale: String,
+    pub user_locale: String,
+    pub time_zone: String,
+    // Edition & licensing
+    pub image_name: String,
+    pub image_index: u32,
+    pub product_key: String,
+    // Machine
+    pub computer_name: String,
+    pub owner: String,
+    pub organization: String,
+    // First account & first run
+    pub username: String,
+    pub password: String,
+    pub administrator: bool,
+    pub autologon: bool,
+    pub autologon_count: u32,
+    pub skip_oobe: bool,
+    pub network_location: String,
+    pub enable_rdp: bool,
+    pub first_logon_commands: Vec<String>,
+    // Disk
+    pub partition_mode: UnattendPartitionMode,
+    pub target_disk: u32,
+    /// Windows partition size in GB; 0 = all remaining space.
+    pub windows_size_gb: u32,
+    pub windows_label: String,
+    pub efi_size_mb: u32,
+    pub reserved_size_mb: u32,
+    /// Skip the "type YES" confirmation even when the disk already has partitions.
+    pub force_wipe: bool,
+    /// Delete the temporary staging partition and grow C: back at first logon.
+    pub remove_staging_after_install: bool,
+}
+
+impl Default for UnattendForm {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ui_language: "en-US".into(),
+            input_locale: "en-US".into(),
+            system_locale: "en-US".into(),
+            user_locale: "en-US".into(),
+            time_zone: "UTC".into(),
+            image_name: String::new(),
+            image_index: 0,
+            product_key: String::new(),
+            computer_name: "*".into(),
+            owner: String::new(),
+            organization: String::new(),
+            username: "admin".into(),
+            password: String::new(),
+            administrator: true,
+            autologon: true,
+            autologon_count: 1,
+            skip_oobe: true,
+            network_location: "Home".into(),
+            enable_rdp: false,
+            first_logon_commands: Vec::new(),
+            partition_mode: UnattendPartitionMode::Interactive,
+            target_disk: 0,
+            windows_size_gb: 0,
+            windows_label: "Windows".into(),
+            efi_size_mb: 260,
+            reserved_size_mb: 500,
+            force_wipe: false,
+            remove_staging_after_install: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -373,6 +468,7 @@ impl AppConfig {
                         smb_share: String::new(),
                         smb_user: String::new(),
                         smb_password: String::new(),
+                        unattend: UnattendForm::default(),
                     },
                     NetBootEntry {
                         id: "alpine-netboot".to_string(),
@@ -396,6 +492,7 @@ impl AppConfig {
                         smb_share: String::new(),
                         smb_user: String::new(),
                         smb_password: String::new(),
+                        unattend: UnattendForm::default(),
                     },
                     NetBootEntry {
                         id: "windows-winpe".to_string(),
@@ -419,6 +516,7 @@ impl AppConfig {
                         smb_share: String::new(),
                         smb_user: String::new(),
                         smb_password: String::new(),
+                        unattend: UnattendForm::default(),
                     },
                 ],
                 mac_bindings: vec![],
