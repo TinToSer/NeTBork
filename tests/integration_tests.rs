@@ -1143,11 +1143,12 @@ fn test_winpe_ftp_staging_script_downloads_install_wim_then_runs_setup() {
     assert!(s.contains("echo get /netboot/images/win10/sources/install.wim install.wim"));
     assert!(s.contains("ftp -n -s:X:\\nb_ftp.txt"));
     assert!(s.contains("wpeutil DisableFirewall"), "WinPE firewall blocks active FTP data connections");
-    assert!(s.contains(":ftpstall") && s.contains("if !STALL! GEQ 12 goto :ftpstall"), "must not wait forever");
+    assert!(s.contains(":ftpstall") && s.contains("if !STALL! GEQ 30 goto :ftpstall"), "must not wait forever");
     assert!(s.contains(":netwait") && s.contains("ping -n 1 -w 1000 192.168.1.10"), "must wait for the network first");
 
     // Exact byte-count verification (3 MiB + 17) and a staging partition = image MB + 1 GiB slack.
-    assert!(s.contains(&format!("\"!GOT!\"==\"{}\"", 3 * 1024 * 1024 + 17)));
+    assert!(s.contains(&format!("find \"{}\"", 3 * 1024 * 1024 + 17)), "exact byte-count verification");
+    assert!(s.contains(":freemb") && s.contains("bytes free"), "progress must not depend on file size");
     assert!(s.contains("create partition primary size=1028"), "{}", s);
     assert!(s.contains("format fs=ntfs quick label=NBSTAGE"));
 
@@ -1361,6 +1362,86 @@ async fn test_ipxe_scripts_follow_the_clients_host_header_unless_base_is_pinned(
     state.config.write().await.netboot.http_base_url = "http://pinned.example:9000".into();
     let pinned = fetch("/netboot/boot.ipxe", "192.168.60.1:8000").await;
     assert!(pinned.contains("set netbork-base http://pinned.example:9000"), "{}", pinned);
+
+    let _ = sd_tx.send(true);
+    let _ = h.await;
+    let _ = std::fs::remove_dir_all(base);
+}
+
+// ============================================================================
+// Customised ISOs: the ISO's own autounattend.xml must be honoured in a network install exactly as
+// it is from DVD/USB (Setup only auto-detects it at the media root, which a netboot does not have).
+// ============================================================================
+
+#[test]
+fn test_windows_iso_own_autounattend_is_passed_to_setup_untouched() {
+    use netbork::protocols::netboot::winpe_answer_file_bytes;
+    const UNATTEND: &str = " /unattend:X:\\Windows\\System32\\autounattend.xml";
+    let (base, mut cfg) = ftp_staging_cfg("answer-file");
+    let tree = PathBuf::from(&cfg.http_files.root_dir).join("netboot/images/win10");
+
+    // Realistic file: UTF-8 BOM, CRLF line endings and non-ASCII text must survive byte for byte.
+    let mut original = vec![0xEF, 0xBB, 0xBF];
+    original.extend_from_slice("<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<unattend><!-- caf\u{e9} --></unattend>\r\n".as_bytes());
+    std::fs::write(tree.join("AutoUnattend.XML"), &original).unwrap(); // name matched case-insensitively
+
+    assert_eq!(winpe_answer_file_bytes(&cfg, "windows-winpe").unwrap(), original);
+
+    // Setup is told to use it in every install flow, and the iPXE script injects it into WinPE.
+    let staging = generate_winpe_virtual_file(&cfg, "windows-winpe", "startnet.cmd").unwrap();
+    assert!(staging.contains(&format!("install.wim{}", UNATTEND)), "FTP staging must pass /unattend");
+    let entry_script = generate_entry_script(&cfg, "windows-winpe").unwrap();
+    assert!(entry_script.contains(
+        "initrd --name autounattend.xml ${base}/netboot/winpe/windows-winpe/autounattend.xml autounattend.xml"
+    ));
+    let mut smb_cfg = cfg.clone();
+    smb_cfg.netboot.entries.iter_mut().find(|e| e.id == "windows-winpe").unwrap().smb_share = "\\\\10.0.0.5\\win".into();
+    let smb = generate_winpe_virtual_file(&smb_cfg, "windows-winpe", "startnet.cmd").unwrap();
+    assert!(smb.contains(&format!("Z:\\setup.exe{}", UNATTEND)), "SMB flow must pass /unattend");
+
+    // An explicit answer file on the profile always wins over the ISO's.
+    cfg.netboot.entries.iter_mut().find(|e| e.id == "windows-winpe").unwrap().autounattend_xml =
+        "<unattend>override</unattend>".into();
+    assert_eq!(winpe_answer_file_bytes(&cfg, "windows-winpe").unwrap(), b"<unattend>override</unattend>");
+
+    // No override and no file in the ISO: nothing is injected and Setup gets no /unattend.
+    cfg.netboot.entries.iter_mut().find(|e| e.id == "windows-winpe").unwrap().autounattend_xml.clear();
+    std::fs::remove_file(tree.join("AutoUnattend.XML")).unwrap();
+    assert!(winpe_answer_file_bytes(&cfg, "windows-winpe").is_none());
+    assert!(!generate_winpe_virtual_file(&cfg, "windows-winpe", "startnet.cmd").unwrap().contains("/unattend"));
+    assert!(!generate_entry_script(&cfg, "windows-winpe").unwrap().contains("autounattend.xml"));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[tokio::test]
+async fn test_http_serves_the_iso_answer_file_as_raw_bytes() {
+    let (base, state) = make_test_state("answer-http");
+    let (port, root) = {
+        let mut cfg = state.config.write().await;
+        cfg.netboot.entries.iter_mut().find(|e| e.id == "windows-winpe").unwrap().install_share_path = "netboot/images/w".into();
+        (cfg.http_files.port, PathBuf::from(&cfg.http_files.root_dir))
+    };
+    let tree = root.join("netboot/images/w");
+    std::fs::create_dir_all(&tree).unwrap();
+    // Not valid UTF-8 on purpose (UTF-16LE with BOM): must be served byte-exact, never re-encoded.
+    let original: Vec<u8> = vec![0xFF, 0xFE, b'<', 0, b'u', 0, 0xE9, 0, b'>', 0];
+    std::fs::write(tree.join("autounattend.xml"), &original).unwrap();
+
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let st = state.clone();
+    let h = tokio::spawn(async move { run_http_server(st, false, sd_rx).await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let client = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{}/netboot/winpe/windows-winpe/autounattend.xml", port);
+
+    let resp = client.get(&url).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("content-type").unwrap(), "application/xml");
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), original.as_slice());
+
+    // Without the file there is nothing to serve.
+    std::fs::remove_file(tree.join("autounattend.xml")).unwrap();
+    assert_eq!(client.get(&url).send().await.unwrap().status(), 404);
 
     let _ = sd_tx.send(true);
     let _ = h.await;

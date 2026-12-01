@@ -810,7 +810,8 @@ export default function NetBootPage({ onRefresh, notify }: Props) {
                       </label>
                       <label className="sm:col-span-2 space-y-1">
                         <span className="text-slate-400">
-                          Optional autounattend.xml (injected directly into X:\Windows\System32\)
+                          Optional autounattend.xml override. Leave empty to use the ISO's own
+                          autounattend.xml automatically (if it has one)
                         </span>
                         <textarea
                           rows={4}

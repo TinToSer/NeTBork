@@ -245,6 +245,14 @@ pub async fn handle_request(
         }
         if let Some(rest) = decoded_path.strip_prefix("/netboot/winpe/") {
             if let Some((entry_id, filename)) = rest.split_once('/') {
+                if filename.eq_ignore_ascii_case("autounattend.xml") {
+                    let bytes = crate::protocols::netboot::winpe_answer_file_bytes(&cfg_guard, entry_id);
+                    drop(cfg_guard);
+                    return match bytes {
+                        Some(b) => bytes_response(StatusCode::OK, "application/xml", b, method == Method::HEAD),
+                        None => simple_response(StatusCode::NOT_FOUND, "No answer file for this profile"),
+                    };
+                }
                 let content = {
                     let eff = cfg_with_request_base(&cfg_guard, req.headers());
                     crate::protocols::netboot::generate_winpe_virtual_file(&eff, entry_id, filename)
@@ -920,6 +928,18 @@ fn format_size(bytes: u64) -> String {
         format!("{} B", bytes)
     } else {
         format!("{:.1} {}", val, UNITS[idx])
+    }
+}
+
+fn bytes_response(status: StatusCode, content_type: &str, body: Vec<u8>, is_head: bool) -> Response<Body> {
+    let resp = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, HeaderValue::from_str(content_type).unwrap())
+        .header(header::CONTENT_LENGTH, body.len().to_string());
+    if is_head {
+        resp.body(Body::empty()).unwrap()
+    } else {
+        resp.body(Body::from(body)).unwrap()
     }
 }
 

@@ -435,7 +435,7 @@ pub fn generate_entry_script(cfg: &AppConfig, entry_id: &str) -> Option<String> 
                     entry.id
                 ));
             }
-            if !entry.autounattend_xml.trim().is_empty() {
+            if has_answer_file(cfg, entry) {
                 s.push_str(&format!(
                     "initrd --name autounattend.xml ${{base}}/netboot/winpe/{}/autounattend.xml autounattend.xml\n",
                     entry.id
@@ -477,7 +477,7 @@ pub fn generate_winpe_virtual_file(cfg: &AppConfig, entry_id: &str, filename: &s
     match filename.to_lowercase().as_str() {
         "winpeshl.ini" => Some("[LaunchApps]\r\n\"startnet.cmd\"\r\n".to_string()),
         "startnet.cmd" => {
-            let unattend_flag = if !entry.autounattend_xml.trim().is_empty() {
+            let unattend_flag = if has_answer_file(cfg, entry) {
                 " /unattend:X:\\Windows\\System32\\autounattend.xml"
             } else {
                 ""
@@ -574,15 +574,45 @@ cmd.exe
             // WinPE batch files need CRLF line endings.
             Some(script.replace("\r\n", "\n").replace('\n', "\r\n"))
         }
-        "autounattend.xml" => {
-            if entry.autounattend_xml.trim().is_empty() {
-                None
-            } else {
-                Some(entry.autounattend_xml.clone())
-            }
-        }
+        "autounattend.xml" => winpe_answer_file_bytes(cfg, entry_id)
+            .map(|b| String::from_utf8_lossy(&b).into_owned()),
         _ => None,
     }
+}
+
+/// The answer file Windows Setup would find at the root of the installation media: the
+/// `autounattend.xml` of the extracted ISO (matched case-insensitively, capped at 1 MiB).
+fn iso_answer_file(cfg: &AppConfig, entry: &NetBootEntry) -> Option<std::path::PathBuf> {
+    let rel = clean_http_rel(&entry.install_share_path);
+    if rel.is_empty() {
+        return None;
+    }
+    let dir = Path::new(&cfg.http_files.root_dir).join(rel);
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .find(|e| {
+            e.file_name().to_string_lossy().eq_ignore_ascii_case("autounattend.xml")
+                && e.file_type().map(|t| t.is_file()).unwrap_or(false)
+        })
+        .map(|e| e.path())
+        .filter(|p| std::fs::metadata(p).map(|m| m.len() <= 1_048_576).unwrap_or(false))
+}
+
+/// True when Setup should be given an answer file: an explicit profile override, or the ISO's own.
+fn has_answer_file(cfg: &AppConfig, entry: &NetBootEntry) -> bool {
+    !entry.autounattend_xml.trim().is_empty() || iso_answer_file(cfg, entry).is_some()
+}
+
+/// Exact bytes of the answer file to inject into Windows PE. An explicit profile override wins;
+/// otherwise the ISO's own `autounattend.xml` is served untouched (encoding and BOM preserved),
+/// so a customised ISO behaves in a network install exactly as it does from DVD or USB.
+pub fn winpe_answer_file_bytes(cfg: &AppConfig, entry_id: &str) -> Option<Vec<u8>> {
+    let entry = cfg.netboot.entries.iter().find(|e| e.id == entry_id)?;
+    if !entry.autounattend_xml.trim().is_empty() {
+        return Some(entry.autounattend_xml.clone().into_bytes());
+    }
+    std::fs::read(iso_answer_file(cfg, entry)?).ok()
 }
 
 /// Everything the FTP-staging boot script needs, validated up front.
@@ -658,10 +688,10 @@ fn plan_ftp_staging(cfg: &AppConfig, entry: &NetBootEntry, base: &str) -> std::r
         mb,
         // NTFS overhead + safety margin on top of the image itself.
         stage_mb: mb + 1024,
-        unattend: if entry.autounattend_xml.trim().is_empty() {
-            String::new()
-        } else {
+        unattend: if has_answer_file(cfg, entry) {
             " /unattend:X:\\Windows\\System32\\autounattend.xml".to_string()
+        } else {
+            String::new()
         },
     })
 }
@@ -726,25 +756,33 @@ if not exist !SL!:\ goto :partfail
 del X:\nb_ftp.done 2>nul
 echo Downloading @FILE@ (@MB@ MB) from NetBork - this takes a few minutes ...
 start "NetBork FTP download" /min cmd /c "ftp -n -s:X:\nb_ftp.txt > X:\nb_ftp.log 2>&1 & echo done > X:\nb_ftp.done"
+rem Progress comes from the staging drive free space: directory-entry file sizes are unreliable
+rem while another process is still writing the file.
+call :freemb !SL! FREE0
 set LASTSZ=-1
+set LASTFREE=-1
 set STALL=0
 :ftpwait
 if exist X:\nb_ftp.done goto :ftpdone
 set CUR=
 for %%I in (!SL!:\@FILE@) do set CUR=%%~zI
 if not defined CUR set CUR=0
-if "!CUR!"=="!LASTSZ!" (set /a STALL+=1) else (set STALL=0)
+call :freemb !SL! FREE1
+set /a USED=FREE0-FREE1
+if !USED! LSS 0 set USED=0
+set /a USEDMB=USED*954/1000
+set CHANGED=1
+if "!CUR!"=="!LASTSZ!" if "!FREE1!"=="!LASTFREE!" set CHANGED=0
+if "!CHANGED!"=="1" (set STALL=0) else (set /a STALL+=1)
 set LASTSZ=!CUR!
-if !STALL! GEQ 12 goto :ftpstall
-set CURMB=!CUR:~0,-6!
-if not defined CURMB set CURMB=0
-echo   downloaded !CURMB! of @MB@ MB
+set LASTFREE=!FREE1!
+if !STALL! GEQ 30 goto :ftpstall
+echo   downloaded about !USEDMB! of @MB@ MB
 ping -n 6 127.0.0.1 >nul
 goto :ftpwait
 :ftpdone
-set GOT=
-for %%I in (!SL!:\@FILE@) do set GOT=%%~zI
-if not "!GOT!"=="@BYTES@" goto :ftpfail
+dir /-c !SL!:\@FILE@ 2>nul | find "@BYTES@" >nul
+if errorlevel 1 goto :ftpfail
 echo Download complete. Starting Windows Setup ...
 if exist X:\setup.exe (
     X:\setup.exe /installfrom:!SL!:\@FILE@@UNATTEND@
@@ -772,12 +810,22 @@ echo If the log shows 425 or Data connection failed, a firewall is blocking acti
 goto :shell
 :ftpfail
 echo.
-echo [ERROR] The download failed or is incomplete (got !GOT! of @BYTES@ bytes). FTP log:
+echo [ERROR] The download failed or is incomplete (expected @BYTES@ bytes). Staged files:
+dir !SL!:\
+echo FTP log:
 type X:\nb_ftp.log
 goto :shell
 :cancel
 echo Cancelled. Disk 0 was not changed.
 goto :shell
+:freemb
+set "_F="
+for /f "tokens=3" %%A in ('dir /-c %1:\ ^| find "bytes free"') do set "_F=%%A"
+if not defined _F set "_F=0"
+set "_M=!_F:~0,-6!"
+if not defined _M set "_M=0"
+set "%2=!_M!"
+goto :eof
 "##;
     template
         .replace("@HOST@", &p.host)
