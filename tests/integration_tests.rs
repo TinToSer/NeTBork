@@ -1084,14 +1084,17 @@ fn test_winpe_startnet_prefers_smb_share_and_escapes_cmd_metacharacters() {
     entry.name = "Win & Lab (x64) 100%".into();
     entry.install_share_path = "netboot/images/win10".into();
 
-    // Without an SMB share: WebDAV attempt + accurate guidance (stock WinPE has no curl/PowerShell).
+    // Without an SMB share and without an extracted install tree: accurate guidance only
+    // (stock WinPE has no WebDAV client, curl or PowerShell, so none is suggested or attempted).
     let plain = generate_winpe_virtual_file(&cfg, "windows-winpe", "startnet.cmd").unwrap();
     assert!(plain.contains("wpeinit"));
-    assert!(plain.contains("net use Z: \"http://192.168.1.10:8000/netboot/images/win10\""));
+    assert!(!plain.contains("net use Z: \"http"), "WebDAV mapping cannot work in WinPE");
     assert!(!plain.to_lowercase().contains("curl/powershell"), "misleading advice is back");
-    assert!(plain.contains("Share this folder over SMB: [NetBork shared files]\\netboot\\images\\win10"));
+    assert!(plain.contains("FTP staging is unavailable: sources\\install.wim was not found"));
+    assert!(plain.contains("share the extracted ISO folder over SMB: [NetBork shared files]\\netboot\\images\\win10"));
     assert!(plain.contains("Profile: Win ^& Lab ^(x64^) 100%%"), "cmd metacharacters not escaped");
     assert!(!plain.contains("Mapping SMB"));
+    assert!(!plain.contains(":ftpstage"));
 
     // With an SMB share + credentials: SMB is mapped first, then setup.exe launched from Z:.
     let entry = cfg.netboot.entries.iter_mut().find(|e| e.id == "windows-winpe").unwrap();
@@ -1099,11 +1102,122 @@ fn test_winpe_startnet_prefers_smb_share_and_escapes_cmd_metacharacters() {
     entry.smb_user = "LAB\\installer".into();
     entry.smb_password = "p%ss\"word".into();
     let smb = generate_winpe_virtual_file(&cfg, "windows-winpe", "startnet.cmd").unwrap();
-    let smb_at = smb.find("net use Z: \"\\\\192.168.1.10\\win10\" \"p%%ssword\" /user:\"LAB\\installer\"").expect("SMB net use line");
-    let dav_at = smb.find("Trying NetBork WebDAV").unwrap();
-    assert!(smb_at < dav_at, "SMB must be attempted before WebDAV");
+    let smb_at = smb
+        .find("net use Z: \"\\\\192.168.1.10\\win10\" \"p%%ssword\" /user:\"LAB\\installer\"")
+        .expect("SMB net use line");
+    assert!(smb_at < smb.find(":mapped").unwrap() + 400, "SMB mapping belongs to the main flow");
     assert!(smb.contains("Z:\\sources\\setup.exe"));
     assert!(smb.contains("\r\n"), "WinPE scripts must use CRLF line endings");
+    assert!(!smb.replace("\r\n", "").contains('\n'), "mixed line endings");
+}
+
+fn ftp_staging_cfg(name: &str) -> (PathBuf, AppConfig) {
+    let base = temp_test_dir(name);
+    let mut cfg = AppConfig::default_with_ip(Ipv4Addr::new(192, 168, 1, 10));
+    cfg.general.data_dir = base.join("data").to_string_lossy().into_owned();
+    cfg.http_files.root_dir = base.join("files").to_string_lossy().into_owned();
+    cfg.ftp.root_dir = cfg.http_files.root_dir.clone();
+    cfg.ftp.port = 2121;
+    cfg.ftp.enabled = true;
+    cfg.ftp.allow_anonymous = true;
+    cfg.tftp.root_dir = base.join("tftp").to_string_lossy().into_owned();
+    let sources = PathBuf::from(&cfg.http_files.root_dir).join("netboot/images/win10/sources");
+    std::fs::create_dir_all(&sources).unwrap();
+    std::fs::write(sources.join("install.wim"), vec![0u8; 3 * 1024 * 1024 + 17]).unwrap();
+    let entry = cfg.netboot.entries.iter_mut().find(|e| e.id == "windows-winpe").unwrap();
+    entry.name = "Win10".into();
+    entry.install_share_path = "netboot/images/win10".into();
+    (base, cfg)
+}
+
+#[test]
+fn test_winpe_ftp_staging_script_downloads_install_wim_then_runs_setup() {
+    let (base, cfg) = ftp_staging_cfg("ftp-stage");
+    let s = generate_winpe_virtual_file(&cfg, "windows-winpe", "startnet.cmd").unwrap();
+
+    // Goes to FTP staging when there is no SMB share, using the server address from the base URL.
+    assert!(s.contains("goto :ftpstage"));
+    assert!(s.contains(":ftpstage"));
+    assert!(s.contains("echo open 192.168.1.10 2121"));
+    assert!(s.contains("echo user anonymous netbork@pxe.local"));
+    assert!(s.contains("echo get /netboot/images/win10/sources/install.wim install.wim"));
+    assert!(s.contains("ftp -n -s:X:\\nb_ftp.txt"));
+    assert!(s.contains("wpeutil DisableFirewall"), "WinPE firewall blocks active FTP data connections");
+    assert!(s.contains(":ftpstall") && s.contains("if !STALL! GEQ 12 goto :ftpstall"), "must not wait forever");
+    assert!(s.contains(":netwait") && s.contains("ping -n 1 -w 1000 192.168.1.10"), "must wait for the network first");
+
+    // Exact byte-count verification (3 MiB + 17) and a staging partition = image MB + 1 GiB slack.
+    assert!(s.contains(&format!("\"!GOT!\"==\"{}\"", 3 * 1024 * 1024 + 17)));
+    assert!(s.contains("create partition primary size=1028"), "{}", s);
+    assert!(s.contains("format fs=ntfs quick label=NBSTAGE"));
+
+    // Safety: blank disk -> automatic; any existing partition -> explicit YES confirmation first.
+    assert!(s.contains("find \"There are no partitions on this disk\""));
+    assert!(s.contains("set /p ANS="));
+    assert!(s.contains("if /i not \"!ANS!\"==\"YES\" goto :cancel"));
+    let confirm_at = s.find("goto :cancel").unwrap();
+    let clean_at = s.find("echo clean").unwrap();
+    assert!(confirm_at < clean_at, "disk must never be cleaned before the confirmation");
+
+    // BIOS vs UEFI partition style, then Setup from the staged image.
+    assert!(s.contains("PEFirmwareType") && s.contains("set PT=gpt"));
+    assert!(s.contains("X:\\setup.exe /installfrom:!SL!:\\install.wim"));
+    // Only tools that exist in the Windows 10 Setup image are used.
+    for missing in ["choice ", "findstr", "timeout ", "curl", "powershell", "bitsadmin", "certutil"] {
+        assert!(!s.to_lowercase().contains(missing), "script uses '{}', absent from WinPE", missing);
+    }
+    // No stray '!' in text (delayed expansion would eat it) outside variables/labels.
+    assert!(!s.contains("!!"));
+    assert!(s.contains("\r\n") && !s.replace("\r\n", "").contains('\n'));
+
+    // With an SMB share configured the share is tried first, then staging as the fallback.
+    let mut cfg2 = cfg.clone();
+    let e = cfg2.netboot.entries.iter_mut().find(|e| e.id == "windows-winpe").unwrap();
+    e.smb_share = "\\\\192.168.1.10\\win10".into();
+    let s2 = generate_winpe_virtual_file(&cfg2, "windows-winpe", "startnet.cmd").unwrap();
+    assert!(s2.find("net use Z:").unwrap() < s2.find("goto :ftpstage").unwrap());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn test_winpe_ftp_staging_is_refused_with_a_clear_reason_when_it_cannot_work() {
+    let (base, cfg) = ftp_staging_cfg("ftp-stage-no");
+    let reason = |c: &AppConfig| -> String {
+        let s = generate_winpe_virtual_file(c, "windows-winpe", "startnet.cmd").unwrap();
+        assert!(!s.contains(":ftpstage"), "staging offered although it cannot work");
+        assert!(s.contains("goto :nosource"));
+        s
+    };
+
+    let mut c = cfg.clone();
+    c.ftp.enabled = false;
+    assert!(reason(&c).contains("FTP staging is unavailable: NetBork's FTP server is disabled"));
+
+    let mut c = cfg.clone();
+    c.ftp.allow_anonymous = false;
+    assert!(reason(&c).contains("anonymous FTP is disabled"));
+
+    let mut c = cfg.clone();
+    c.ftp.root_dir = format!("{}-other", c.http_files.root_dir);
+    assert!(reason(&c).contains("the FTP root differs"));
+
+    let mut c = cfg.clone();
+    c.netboot.entries.iter_mut().find(|e| e.id == "windows-winpe").unwrap().install_share_path = "netboot/images/missing".into();
+    assert!(reason(&c).contains("install.wim was not found"));
+
+    // Paths FTP scripting cannot pass safely (spaces, '%', quotes) are rejected, never injected.
+    let mut c = cfg.clone();
+    let sources = PathBuf::from(&c.http_files.root_dir).join("netboot/images/my win%10/sources");
+    std::fs::create_dir_all(&sources).unwrap();
+    std::fs::write(sources.join("install.wim"), b"x").unwrap();
+    c.netboot.entries.iter_mut().find(|e| e.id == "windows-winpe").unwrap().install_share_path = "netboot/images/my win%10".into();
+    assert!(reason(&c).contains("cannot pass safely"));
+
+    // Non-plain server names (e.g. IPv6 literals) are rejected too.
+    let mut c = cfg.clone();
+    c.netboot.http_base_url = "http://[fe80::1]:8000".into();
+    assert!(reason(&c).contains("not a plain IPv4 address or host name"));
+    let _ = std::fs::remove_dir_all(base);
 }
 
 // ============================================================================

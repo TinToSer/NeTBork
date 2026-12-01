@@ -473,7 +473,6 @@ pub fn generate_winpe_virtual_file(cfg: &AppConfig, entry_id: &str, filename: &s
     let entry = cfg.netboot.entries.iter().find(|e| e.id == entry_id)?;
     let base = cfg.effective_http_base_url();
     let share_rel = clean_http_rel(&entry.install_share_path);
-    let share_url = format!("{}/{}", base, share_rel);
 
     match filename.to_lowercase().as_str() {
         "winpeshl.ini" => Some("[LaunchApps]\r\n\"startnet.cmd\"\r\n".to_string()),
@@ -483,9 +482,13 @@ pub fn generate_winpe_virtual_file(cfg: &AppConfig, entry_id: &str, filename: &s
             } else {
                 ""
             };
-            // Stock WinPE has no WebClient service (so no WebDAV mounts) and no HTTP client
-            // (no curl/PowerShell/bitsadmin) — verified on real Windows 10 PE. An SMB share is
-            // the reliable network install source, so it is tried first when configured.
+            // Verified on real Windows 10 PE: no WebClient (no WebDAV drives), no curl/PowerShell/
+            // bitsadmin, but SMB, ftp.exe and diskpart exist. Install source, in order of preference:
+            //   1. an SMB share, when the profile configures one (nothing is downloaded);
+            //   2. FTP staging: download install.wim from NetBork's own FTP server onto a staging
+            //      partition created with diskpart, then run Setup with /installfrom (nothing to
+            //      prepare on the server);
+            //   3. otherwise print precise guidance.
             let smb = entry.smb_share.trim().replace('/', "\\");
             let smb_block = if smb.is_empty() {
                 String::new()
@@ -500,14 +503,14 @@ pub fn generate_winpe_virtual_file(cfg: &AppConfig, entry_id: &str, filename: &s
                     )
                 };
                 format!(
-                    "echo Mapping SMB installation source {echo_smb} to Z: ...\r\n\
-                     net use Z: \"{smb}\"{creds} /persistent:no\r\n\
-                     dir Z:\\ >nul 2>&1\r\n\
-                     if not errorlevel 1 goto :mapped\r\n\
-                     echo [WARN] SMB mapping failed; trying WebDAV next.\r\n",
-                    echo_smb = cmd_echo(&smb),
-                    smb = cmd_quoted(&smb),
-                    creds = creds
+                    "echo Mapping SMB installation source {} to Z: ...\n\
+                     net use Z: \"{}\"{} /persistent:no\n\
+                     dir Z:\\ >nul 2>&1\n\
+                     if not errorlevel 1 goto :mapped\n\
+                     echo [WARN] SMB mapping failed.\n",
+                    cmd_echo(&smb),
+                    cmd_quoted(&smb),
+                    creds
                 )
             };
             let share_hint = if share_rel.is_empty() {
@@ -515,52 +518,61 @@ pub fn generate_winpe_virtual_file(cfg: &AppConfig, entry_id: &str, filename: &s
             } else {
                 format!("[NetBork shared files]\\{}", share_rel.replace('/', "\\"))
             };
-            let cmd = format!(
-                "@echo off\r\n\
-                 echo ============================================================\r\n\
-                 echo   NetBork Windows Network Setup Bootstrapper\r\n\
-                 echo   Profile: {name}\r\n\
-                 echo ============================================================\r\n\
-                 echo Initializing WinPE network stack...\r\n\
-                 wpeinit\r\n\
-                 ping -n 4 127.0.0.1 >nul\r\n\
-                 {smb_block}\
-                 echo Trying NetBork WebDAV source {echo_url} ...\r\n\
-                 net use Z: \"{url}\" /persistent:no >nul 2>&1\r\n\
-                 dir Z:\\ >nul 2>&1\r\n\
-                 if not errorlevel 1 goto :mapped\r\n\
-                 goto :nosource\r\n\
-                 :mapped\r\n\
-                 if exist Z:\\setup.exe (\r\n\
-                     echo Launching Windows Setup from Z:\\setup.exe ...\r\n\
-                     Z:\\setup.exe{unattend}\r\n\
-                     goto :eof\r\n\
-                 )\r\n\
-                 if exist Z:\\sources\\setup.exe (\r\n\
-                     echo Launching Windows Setup from Z:\\sources\\setup.exe ...\r\n\
-                     Z:\\sources\\setup.exe{unattend}\r\n\
-                     goto :eof\r\n\
-                 )\r\n\
-                 echo [WARN] Z: is mapped but has no setup.exe - point the share at the extracted ISO root.\r\n\
-                 goto :shell\r\n\
-                 :nosource\r\n\
-                 echo.\r\n\
-                 echo [INFO] No Windows installation source could be mapped.\r\n\
-                 echo        Stock WinPE cannot mount HTTP/WebDAV shares and has no HTTP client.\r\n\
-                 echo        Share this folder over SMB: {hint}\r\n\
-                 echo        then set the SMB install share on this NetBork profile, or map it by hand:\r\n\
-                 echo            net use Z: \\\\SERVER\\SHARE   then   Z:\\setup.exe\r\n\
-                 :shell\r\n\
-                 echo Dropping to interactive WinPE command prompt...\r\n\
-                 cmd.exe\r\n",
-                name = cmd_echo(&entry.name),
-                smb_block = smb_block,
-                echo_url = cmd_echo(&share_url),
-                url = cmd_quoted(&share_url),
-                hint = cmd_echo(&share_hint),
-                unattend = unattend_flag
-            );
-            Some(cmd)
+
+            let (after_smb, ftp_block, ftp_reason) = match plan_ftp_staging(cfg, entry, &base) {
+                Ok(plan) => ("goto :ftpstage".to_string(), ftp_staging_block(&plan), String::new()),
+                Err(reason) => (
+                    "goto :nosource".to_string(),
+                    String::new(),
+                    format!("echo        FTP staging is unavailable: {}\n", cmd_echo(&reason)),
+                ),
+            };
+
+            let template = r#"@echo off
+echo ============================================================
+echo   NetBork Windows Network Setup Bootstrapper
+echo   Profile: @NAME@
+echo ============================================================
+echo Initializing WinPE network stack...
+wpeinit
+wpeutil DisableFirewall >nul 2>&1
+ping -n 4 127.0.0.1 >nul
+@SMB@@AFTERSMB@
+:mapped
+if exist Z:\setup.exe (
+    echo Launching Windows Setup from Z:\setup.exe ...
+    Z:\setup.exe@UNATTEND@
+    goto :eof
+)
+if exist Z:\sources\setup.exe (
+    echo Launching Windows Setup from Z:\sources\setup.exe ...
+    Z:\sources\setup.exe@UNATTEND@
+    goto :eof
+)
+echo [WARN] Z: is mapped but has no setup.exe - point the share at the extracted ISO root.
+goto :shell
+:nosource
+echo.
+echo [INFO] No Windows installation source could be reached.
+echo        Windows PE cannot open HTTP/WebDAV shares and has no HTTP client.
+@REASON@echo        Easiest fix: share the extracted ISO folder over SMB: @HINT@
+echo        then set the SMB install share on this NetBork profile, or map it by hand:
+echo            net use Z: \\SERVER\SHARE   then   Z:\setup.exe
+goto :shell
+@FTPBLOCK@:shell
+echo Dropping to interactive WinPE command prompt...
+cmd.exe
+"#;
+            let script = template
+                .replace("@NAME@", &cmd_echo(&entry.name))
+                .replace("@SMB@", &smb_block)
+                .replace("@AFTERSMB@", &after_smb)
+                .replace("@UNATTEND@", unattend_flag)
+                .replace("@REASON@", &ftp_reason)
+                .replace("@HINT@", &cmd_echo(&share_hint))
+                .replace("@FTPBLOCK@", &ftp_block);
+            // WinPE batch files need CRLF line endings.
+            Some(script.replace("\r\n", "\n").replace('\n', "\r\n"))
         }
         "autounattend.xml" => {
             if entry.autounattend_xml.trim().is_empty() {
@@ -571,6 +583,211 @@ pub fn generate_winpe_virtual_file(cfg: &AppConfig, entry_id: &str, filename: &s
         }
         _ => None,
     }
+}
+
+/// Everything the FTP-staging boot script needs, validated up front.
+struct FtpStaging {
+    host: String,
+    port: u16,
+    remote_path: String,
+    file: String,
+    bytes: u64,
+    mb: u64,
+    stage_mb: u64,
+    unattend: String,
+}
+
+fn is_plain_path(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+}
+
+/// Decides whether the Windows PE boot script can fetch `install.wim` from NetBork's FTP server.
+/// `Err` carries a human-readable reason that is shown on the client's screen.
+fn plan_ftp_staging(cfg: &AppConfig, entry: &NetBootEntry, base: &str) -> std::result::Result<FtpStaging, String> {
+    if !cfg.ftp.enabled {
+        return Err("NetBork's FTP server is disabled (enable it on the File Servers page)".into());
+    }
+    if !cfg.ftp.allow_anonymous {
+        return Err("anonymous FTP is disabled in NetBork".into());
+    }
+    let norm = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_string();
+    if norm(&cfg.ftp.root_dir) != norm(&cfg.http_files.root_dir) {
+        return Err("the FTP root differs from the HTTP/shared-files root".into());
+    }
+    let share_rel = clean_http_rel(&entry.install_share_path);
+    if share_rel.is_empty() {
+        return Err("this profile has no extracted install tree (import the ISO with 'Extract entire ISO tree')".into());
+    }
+    let sources = Path::new(&cfg.http_files.root_dir).join(&share_rel).join("sources");
+    let (file, bytes) = ["install.wim", "install.esd"]
+        .iter()
+        .find_map(|name| {
+            std::fs::metadata(sources.join(name))
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| (name.to_string(), m.len()))
+        })
+        .ok_or_else(|| "sources\\install.wim was not found in the extracted tree".to_string())?;
+    let remote_path = format!("/{}/sources/{}", share_rel.trim_matches('/'), file);
+    if !is_plain_path(&remote_path) {
+        return Err("the install path contains characters FTP scripting cannot pass safely".into());
+    }
+    let host_part = base
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split('/')
+        .next()
+        .unwrap_or("");
+    let host = match host_part.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => host_part,
+    };
+    if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')) {
+        return Err("the server address is not a plain IPv4 address or host name".into());
+    }
+    let mb = (bytes + 1_048_575) / 1_048_576;
+    Ok(FtpStaging {
+        host: host.to_string(),
+        port: cfg.ftp.port,
+        remote_path,
+        file,
+        bytes,
+        mb,
+        // NTFS overhead + safety margin on top of the image itself.
+        stage_mb: mb + 1024,
+        unattend: if entry.autounattend_xml.trim().is_empty() {
+            String::new()
+        } else {
+            " /unattend:X:\\Windows\\System32\\autounattend.xml".to_string()
+        },
+    })
+}
+
+/// Batch section: stage `install.wim` on a new partition of disk 0 via FTP, then run Setup from it.
+/// Disk 0 is erased automatically only when it has no partitions; otherwise the user must type YES.
+fn ftp_staging_block(p: &FtpStaging) -> String {
+    let template = r##":ftpstage
+setlocal enabledelayedexpansion
+echo.
+echo ------------------------------------------------------------
+echo  No SMB share is configured: using NetBork FTP staging.
+echo  Source  : ftp://@HOST@:@PORT@@RPATH@  (@MB@ MB)
+echo  Staging : a @STGMB@ MB NTFS partition on disk 0
+echo ------------------------------------------------------------
+set TRY=0
+:netwait
+ping -n 1 -w 1000 @HOST@ >nul
+if not errorlevel 1 goto :netok
+set /a TRY+=1
+if !TRY! GEQ 25 goto :netok
+ping -n 2 127.0.0.1 >nul
+goto :netwait
+:netok
+> X:\nb_probe.txt echo select disk 0
+>> X:\nb_probe.txt echo list partition
+diskpart /s X:\nb_probe.txt > X:\nb_probe.out 2>&1
+find "Disk 0 is now the selected disk" X:\nb_probe.out >nul
+if errorlevel 1 goto :nodisk
+find "There are no partitions on this disk" X:\nb_probe.out >nul
+if not errorlevel 1 goto :diskblank
+echo.
+echo  Disk 0 already contains partitions:
+type X:\nb_probe.out
+echo.
+echo  WARNING: ALL DATA ON DISK 0 WILL BE ERASED to stage and install Windows.
+set ANS=
+set /p ANS= Type YES to erase disk 0 and continue (anything else cancels):
+if /i not "!ANS!"=="YES" goto :cancel
+:diskblank
+set PT=mbr
+reg query HKLM\System\CurrentControlSet\Control /v PEFirmwareType 2>nul | find "0x2" >nul
+if not errorlevel 1 set PT=gpt
+set SL=
+for %%L in (S T U V W Y) do if not defined SL if not exist %%L:\ set SL=%%L
+if not defined SL goto :noletter
+> X:\nb_part.txt echo select disk 0
+>> X:\nb_part.txt echo clean
+>> X:\nb_part.txt echo convert !PT!
+>> X:\nb_part.txt echo create partition primary size=@STGMB@
+>> X:\nb_part.txt echo format fs=ntfs quick label=NBSTAGE
+>> X:\nb_part.txt echo assign letter=!SL!
+echo Creating the staging partition (!PT!) ...
+diskpart /s X:\nb_part.txt > X:\nb_part.out 2>&1
+if not exist !SL!:\ goto :partfail
+> X:\nb_ftp.txt echo open @HOST@ @PORT@
+>> X:\nb_ftp.txt echo user anonymous netbork@pxe.local
+>> X:\nb_ftp.txt echo binary
+>> X:\nb_ftp.txt echo lcd !SL!:\
+>> X:\nb_ftp.txt echo get @RPATH@ @FILE@
+>> X:\nb_ftp.txt echo quit
+del X:\nb_ftp.done 2>nul
+echo Downloading @FILE@ (@MB@ MB) from NetBork - this takes a few minutes ...
+start "NetBork FTP download" /min cmd /c "ftp -n -s:X:\nb_ftp.txt > X:\nb_ftp.log 2>&1 & echo done > X:\nb_ftp.done"
+set LASTSZ=-1
+set STALL=0
+:ftpwait
+if exist X:\nb_ftp.done goto :ftpdone
+set CUR=
+for %%I in (!SL!:\@FILE@) do set CUR=%%~zI
+if not defined CUR set CUR=0
+if "!CUR!"=="!LASTSZ!" (set /a STALL+=1) else (set STALL=0)
+set LASTSZ=!CUR!
+if !STALL! GEQ 12 goto :ftpstall
+set CURMB=!CUR:~0,-6!
+if not defined CURMB set CURMB=0
+echo   downloaded !CURMB! of @MB@ MB
+ping -n 6 127.0.0.1 >nul
+goto :ftpwait
+:ftpdone
+set GOT=
+for %%I in (!SL!:\@FILE@) do set GOT=%%~zI
+if not "!GOT!"=="@BYTES@" goto :ftpfail
+echo Download complete. Starting Windows Setup ...
+if exist X:\setup.exe (
+    X:\setup.exe /installfrom:!SL!:\@FILE@@UNATTEND@
+    goto :eof
+)
+X:\sources\setup.exe /installfrom:!SL!:\@FILE@@UNATTEND@
+goto :eof
+:nodisk
+echo.
+echo [ERROR] Windows PE sees no disk 0. The machine may use a storage controller Windows PE has no driver for.
+goto :shell
+:noletter
+echo [ERROR] No free drive letter for the staging partition.
+goto :shell
+:partfail
+echo.
+echo [ERROR] Could not create the staging partition (disk too small?). diskpart said:
+type X:\nb_part.out
+goto :shell
+:ftpstall
+echo.
+echo [ERROR] The download stalled: no data for about 70 seconds. FTP log:
+type X:\nb_ftp.log
+echo If the log shows 425 or Data connection failed, a firewall is blocking active FTP between this PC and NetBork.
+goto :shell
+:ftpfail
+echo.
+echo [ERROR] The download failed or is incomplete (got !GOT! of @BYTES@ bytes). FTP log:
+type X:\nb_ftp.log
+goto :shell
+:cancel
+echo Cancelled. Disk 0 was not changed.
+goto :shell
+"##;
+    template
+        .replace("@HOST@", &p.host)
+        .replace("@PORT@", &p.port.to_string())
+        .replace("@RPATH@", &p.remote_path)
+        .replace("@FILE@", &p.file)
+        .replace("@BYTES@", &p.bytes.to_string())
+        .replace("@MB@", &p.mb.to_string())
+        .replace("@STGMB@", &p.stage_mb.to_string())
+        .replace("@UNATTEND@", &p.unattend)
 }
 
 /// Escapes text for an unquoted `echo` in a .cmd file (metacharacters + `%` expansion).

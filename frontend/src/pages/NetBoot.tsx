@@ -768,7 +768,8 @@ export default function NetBootPage({ onRefresh, notify }: Props) {
                       </label>
                       <label className="sm:col-span-2 space-y-1">
                         <span className="text-slate-400">
-                          SMB Install Share (UNC) — recommended: stock WinPE cannot mount HTTP/WebDAV
+                          SMB Install Share (UNC) — optional. Leave empty to download install.wim over
+                          NetBork FTP onto a staging partition (FTP server must be enabled)
                         </span>
                         <input
                           value={editing.smb_share ?? ''}
