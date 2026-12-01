@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowDownLeft,
   ArrowUpRight,
+  Copy,
   Globe,
   HardDrive,
   Network,
@@ -157,22 +158,42 @@ export default function DashboardPage({
               <EndpointRow
                 label="HTTP / WebDAV"
                 value={overview?.http_base_url || 'http://127.0.0.1:8000'}
+                onCopy={(v) => {
+                  navigator.clipboard.writeText(v);
+                  notify('ok', 'Copied HTTP / WebDAV URL');
+                }}
               />
               <EndpointRow
                 label="FTP"
                 value={`ftp://${overview?.advertise_ip || '127.0.0.1'}:${overview?.ports?.ftp ?? 2121}`}
+                onCopy={(v) => {
+                  navigator.clipboard.writeText(v);
+                  notify('ok', 'Copied FTP URL');
+                }}
               />
               <EndpointRow
                 label="TFTP"
                 value={`${overview?.advertise_ip || '127.0.0.1'}:${overview?.ports?.tftp ?? 6969}`}
+                onCopy={(v) => {
+                  navigator.clipboard.writeText(v);
+                  notify('ok', 'Copied TFTP endpoint');
+                }}
               />
               <EndpointRow
                 label="DNS"
                 value={`${overview?.advertise_ip || '127.0.0.1'}:${overview?.ports?.dns ?? 5353}`}
+                onCopy={(v) => {
+                  navigator.clipboard.writeText(v);
+                  notify('ok', 'Copied DNS endpoint');
+                }}
               />
               <EndpointRow
                 label="iPXE Menu"
                 value={`${overview?.http_base_url || ''}/netboot/boot.ipxe`}
+                onCopy={(v) => {
+                  navigator.clipboard.writeText(v);
+                  notify('ok', 'Copied iPXE Menu URL');
+                }}
               />
             </div>
           </div>
@@ -310,11 +331,28 @@ function KpiCard({
   );
 }
 
-function EndpointRow({ label, value }: { label: string; value: string }) {
+function EndpointRow({
+  label,
+  value,
+  onCopy,
+}: {
+  label: string;
+  value: string;
+  onCopy: (val: string) => void;
+}) {
   return (
-    <div className="flex items-center justify-between gap-2 bg-[#070b14] border border-slate-800/80 rounded-lg px-3 py-2">
+    <div className="flex items-center justify-between gap-2 bg-[#070b14] border border-slate-800/80 rounded-lg px-3 py-2 group">
       <span className="text-slate-500 shrink-0">{label}</span>
-      <span className="text-cyan-300 truncate select-all">{value}</span>
+      <div className="flex items-center gap-1.5 min-w-0">
+        <span className="text-cyan-300 truncate select-all">{value}</span>
+        <button
+          onClick={() => onCopy(value)}
+          title={`Copy ${label}`}
+          className="text-slate-600 hover:text-cyan-300 shrink-0 cursor-pointer transition-colors"
+        >
+          <Copy className="w-3 h-3" />
+        </button>
+      </div>
     </div>
   );
 }
@@ -346,7 +384,7 @@ function ServiceCard({
             {svc.state}
           </span>
         </div>
-        <div className="text-xs font-mono text-slate-400 mt-1.5">
+        <div className="text-xs font-mono text-slate-400 mt-1.5 break-words">
           {svc.bind_addr ? `Bound: ${svc.bind_addr}` : 'Not listening'}
         </div>
         {svc.last_error && (

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { memo, useCallback, useEffect, useState } from 'react';
 import { Lock, Network, RefreshCw, Save, Shield } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import { PageSkeleton } from '../components/Loaders';
@@ -10,7 +10,7 @@ interface Props {
   notify: (kind: 'ok' | 'err', text: string) => void;
 }
 
-export default function SettingsPage({ overview, onRefresh, notify }: Props) {
+export default memo(function SettingsPage({ overview, onRefresh, notify }: Props) {
   const [cfg, setCfg] = useState<AppConfig | null>(null);
   const [regenBusy, setRegenBusy] = useState(false);
 
@@ -233,4 +233,4 @@ export default function SettingsPage({ overview, onRefresh, notify }: Props) {
       </div>
     </div>
   );
-}
+});

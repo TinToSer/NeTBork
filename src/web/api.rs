@@ -694,31 +694,45 @@ async fn delete_dhcp_reservation(
 
 async fn get_netboot_state(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let cfg = state.config.read().await.clone();
-    let bootloaders = list_bootloader_assets(&cfg);
+    let http_base_url = cfg.effective_http_base_url();
     let menu_preview = generate_ipxe_menu(&cfg, "");
+    let nb_cfg = cfg.netboot.clone();
 
-    // Discover .iso files inside the HTTP root directory
-    let root = PathBuf::from(&cfg.http_files.root_dir);
-    let mut isos = Vec::new();
-    for entry in walkdir::WalkDir::new(&root).max_depth(4).into_iter().flatten() {
-        if entry.file_type().is_file() {
-            let name = entry.file_name().to_string_lossy();
-            if name.to_lowercase().ends_with(".iso") {
-                if let Ok(rel) = entry.path().strip_prefix(&root) {
-                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    isos.push(json!({
-                        "path": rel.to_string_lossy().replace('\\', "/"),
-                        "name": name,
-                        "size": size
-                    }));
+    let (bootloaders, isos) = tokio::task::spawn_blocking(move || {
+        let bootloaders = list_bootloader_assets(&cfg);
+        // Discover .iso files inside the HTTP root directory, skipping extracted ISO trees under
+        // `netboot/images` (which can hold thousands of extracted Windows setup files).
+        let root = PathBuf::from(&cfg.http_files.root_dir);
+        let extracted_root = root.join("netboot").join("images");
+        let mut isos = Vec::new();
+        for entry in walkdir::WalkDir::new(&root)
+            .max_depth(4)
+            .into_iter()
+            .filter_entry(|e| e.path() != extracted_root)
+            .flatten()
+        {
+            if entry.file_type().is_file() {
+                let name = entry.file_name().to_string_lossy();
+                if name.to_lowercase().ends_with(".iso") {
+                    if let Ok(rel) = entry.path().strip_prefix(&root) {
+                        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                        isos.push(json!({
+                            "path": rel.to_string_lossy().replace('\\', "/"),
+                            "name": name,
+                            "size": size
+                        }));
+                    }
                 }
             }
         }
-    }
+        (bootloaders, isos)
+    })
+    .await
+    .unwrap_or_default();
 
     Json(json!({
-        "config": cfg.netboot,
-        "http_base_url": cfg.effective_http_base_url(),
+        "config": nb_cfg,
+        "http_base_url": http_base_url,
         "bootloaders": bootloaders,
         "isos": isos,
         "menu_preview": menu_preview

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ChevronRight,
   Copy,
@@ -24,7 +24,7 @@ interface Props {
   notify: (kind: 'ok' | 'err', text: string) => void;
 }
 
-export default function FilesPage({ overview, onRefresh, notify }: Props) {
+const FilesPage = memo(function FilesPage({ overview, onRefresh, notify }: Props) {
   const [scope, setScope] = useState<'files' | 'tftp' | 'bootloaders'>('files');
   const [cwd, setCwd] = useState('');
   const [items, setItems] = useState<FileEntryDto[]>([]);
@@ -636,7 +636,9 @@ export default function FilesPage({ overview, onRefresh, notify }: Props) {
       )}
     </div>
   );
-}
+});
+
+export default FilesPage;
 
 function MountCard({
   title,

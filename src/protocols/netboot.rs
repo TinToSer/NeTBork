@@ -6,8 +6,34 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 use uuid::Uuid;
+
+/// Cache `(size, mtime) -> sha256` for bootloader assets so `GET /api/netboot` never re-reads
+/// and re-hashes megabytes of unchanged binaries on every page load.
+static BOOTLOADER_HASH_CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, Option<SystemTime>, String)>>> =
+    OnceLock::new();
+
+fn cached_sha256(path: &Path, size: u64, mtime: Option<SystemTime>) -> Option<String> {
+    let cache = BOOTLOADER_HASH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((s, mt, hash)) = guard.get(path) {
+            if *s == size && *mt == mtime {
+                return Some(hash.clone());
+            }
+        }
+    }
+    let data = std::fs::read(path).ok()?;
+    let mut h = Sha256::new();
+    h.update(&data);
+    let digest = hex::encode(h.finalize());
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(path.to_path_buf(), (size, mtime, digest.clone()));
+    }
+    Some(digest)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootloaderAssetInfo {
@@ -69,12 +95,9 @@ pub fn list_bootloader_assets(cfg: &AppConfig) -> Vec<BootloaderAssetInfo> {
             let path = dir.join(filename);
             let (installed, size_bytes, sha256) = if path.is_file() {
                 let meta = std::fs::metadata(&path).ok();
-                let size = meta.map(|m| m.len());
-                let hash = std::fs::read(&path).ok().map(|data| {
-                    let mut h = Sha256::new();
-                    h.update(&data);
-                    hex::encode(h.finalize())
-                });
+                let size = meta.as_ref().map(|m| m.len());
+                let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+                let hash = size.and_then(|s| cached_sha256(&path, s, mtime));
                 (true, size, hash)
             } else {
                 (false, None, None)
@@ -185,6 +208,11 @@ pub(crate) fn clean_http_rel(path: &str) -> String {
 /// Automatically honours per-MAC boot pinning so specific machines can auto-boot straight into Linux or Windows!
 pub fn generate_ipxe_menu(cfg: &AppConfig, query: &str) -> String {
     let base = cfg.effective_http_base_url();
+    generate_ipxe_menu_with_base(cfg, query, &base)
+}
+
+/// Same as [`generate_ipxe_menu`], using an explicit HTTP base URL without cloning `AppConfig`.
+pub fn generate_ipxe_menu_with_base(cfg: &AppConfig, query: &str, base: &str) -> String {
     let params = parse_query_params(query);
 
     // Check MAC auto-boot pinning (explicit mac_bindings or DHCP reservation boot_entry_id)
@@ -205,7 +233,7 @@ pub fn generate_ipxe_menu(cfg: &AppConfig, query: &str) -> String {
                 });
 
             if let Some(entry_id) = pinned_id {
-                if let Some(script) = generate_entry_script(cfg, &entry_id) {
+                if let Some(script) = generate_entry_script_with_base(cfg, &entry_id, base) {
                     return format!(
                         "#!ipxe\n# Auto-booting pinned profile '{}' for MAC {}\necho NetBork: Auto-booting pinned profile {} for {}...\n{}",
                         entry_id,
@@ -340,8 +368,13 @@ pub fn generate_ipxe_menu(cfg: &AppConfig, query: &str) -> String {
 
 /// Generates an executable iPXE script for a specific NetBoot entry.
 pub fn generate_entry_script(cfg: &AppConfig, entry_id: &str) -> Option<String> {
-    let entry = cfg.netboot.entries.iter().find(|e| e.id == entry_id)?;
     let base = cfg.effective_http_base_url();
+    generate_entry_script_with_base(cfg, entry_id, &base)
+}
+
+/// Same as [`generate_entry_script`], using an explicit HTTP base URL without cloning `AppConfig`.
+pub fn generate_entry_script_with_base(cfg: &AppConfig, entry_id: &str, base: &str) -> Option<String> {
+    let entry = cfg.netboot.entries.iter().find(|e| e.id == entry_id)?;
 
     let mut s = String::new();
     s.push_str("#!ipxe\n");
@@ -484,12 +517,22 @@ pub fn generate_entry_script(cfg: &AppConfig, entry_id: &str) -> Option<String> 
 /// Generates dynamic virtual WinPE startup files (`winpeshl.ini`, `startnet.cmd`, `autounattend.xml`)
 /// that `wimboot` injects directly into `X:\Windows\System32\` in RAM without editing `boot.wim`.
 pub fn generate_winpe_virtual_file(cfg: &AppConfig, entry_id: &str, filename: &str) -> Option<String> {
-    let entry = cfg.netboot.entries.iter().find(|e| e.id == entry_id)?;
     let base = cfg.effective_http_base_url();
+    generate_winpe_virtual_file_with_base(cfg, entry_id, filename, &base)
+}
+
+/// Same as [`generate_winpe_virtual_file`], using an explicit HTTP base URL without cloning `AppConfig`.
+pub fn generate_winpe_virtual_file_with_base(
+    cfg: &AppConfig,
+    entry_id: &str,
+    filename: &str,
+    base: &str,
+) -> Option<String> {
+    let entry = cfg.netboot.entries.iter().find(|e| e.id == entry_id)?;
 
     match filename.to_lowercase().as_str() {
         "winpeshl.ini" => Some("[LaunchApps]\r\n\"startnet.cmd\"\r\n".to_string()),
-        "startnet.cmd" => Some(crate::protocols::winpe::startnet_cmd(cfg, entry, &base)),
+        "startnet.cmd" => Some(crate::protocols::winpe::startnet_cmd(cfg, entry, base)),
         "autounattend.xml" => winpe_answer_file_bytes(cfg, entry_id)
             .map(|b| String::from_utf8_lossy(&b).into_owned()),
         other => {

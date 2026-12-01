@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { memo, useCallback, useEffect, useState } from 'react';
 import {
   Network,
   Pin,
@@ -21,7 +21,7 @@ interface Props {
   notify: (kind: 'ok' | 'err', text: string) => void;
 }
 
-export default function DhcpPage({ overview, onRefresh, notify }: Props) {
+export default memo(function DhcpPage({ overview, onRefresh, notify }: Props) {
   const [cfg, setCfg] = useState<DhcpConfig | null>(null);
   const [leases, setLeases] = useState<DhcpLease[]>([]);
   const [dnsText, setDnsText] = useState('');
@@ -228,74 +228,100 @@ export default function DhcpPage({ overview, onRefresh, notify }: Props) {
           </button>
         </div>
 
-        {/* Network Fields */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
-          <label className="space-y-1">
-            <span className="text-slate-400">Server / Next-Server IP</span>
-            <input
-              value={cfg.server_ip}
-              onChange={(e) => setCfg({ ...cfg, server_ip: e.target.value })}
-              className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-3 py-2 font-mono text-white"
-            />
-          </label>
-          <label className="space-y-1">
-            <span className="text-slate-400">Subnet Mask</span>
-            <input
-              value={cfg.subnet_mask}
-              onChange={(e) => setCfg({ ...cfg, subnet_mask: e.target.value })}
-              className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-3 py-2 font-mono text-white"
-            />
-          </label>
-          <label className="space-y-1">
-            <span className="text-slate-400">Pool Start IP</span>
-            <input
-              value={cfg.pool_start}
-              onChange={(e) => setCfg({ ...cfg, pool_start: e.target.value })}
-              className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-3 py-2 font-mono text-white"
-            />
-          </label>
-          <label className="space-y-1">
-            <span className="text-slate-400">Pool End IP</span>
-            <input
-              value={cfg.pool_end}
-              onChange={(e) => setCfg({ ...cfg, pool_end: e.target.value })}
-              className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-3 py-2 font-mono text-white"
-            />
-          </label>
-          <label className="space-y-1">
-            <span className="text-slate-400">Default Gateway (Option 3)</span>
-            <input
-              value={cfg.router}
-              onChange={(e) => setCfg({ ...cfg, router: e.target.value })}
-              className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-3 py-2 font-mono text-white"
-            />
-          </label>
-          <label className="space-y-1">
-            <span className="text-slate-400">DNS Servers (Option 6)</span>
-            <input
-              value={dnsText}
-              onChange={(e) => setDnsText(e.target.value)}
-              className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-3 py-2 font-mono text-white"
-            />
-          </label>
-          <label className="space-y-1">
-            <span className="text-slate-400">Domain Name (Option 15)</span>
-            <input
-              value={cfg.domain_name}
-              onChange={(e) => setCfg({ ...cfg, domain_name: e.target.value })}
-              className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-3 py-2 font-mono text-white"
-            />
-          </label>
-          <label className="space-y-1">
-            <span className="text-slate-400">Lease Duration (seconds)</span>
-            <input
-              type="number"
-              value={cfg.lease_time_secs}
-              onChange={(e) => setCfg({ ...cfg, lease_time_secs: Number(e.target.value) })}
-              className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-3 py-2 font-mono text-white"
-            />
-          </label>
-        </div>
+        {/* Network Fields — only show IP-pool settings in Full DHCPv4 mode */}
+        {cfg.mode === 'proxy_only' ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 text-xs items-end">
+            <label className="space-y-1">
+              <span className="text-slate-400">Default Next-Server IP</span>
+              <input
+                value={cfg.server_ip}
+                onChange={(e) => setCfg({ ...cfg, server_ip: e.target.value })}
+                className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-3 py-2 font-mono text-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">ProxyDHCP BINL Port (UDP)</span>
+              <input
+                type="number"
+                value={cfg.proxy_port}
+                onChange={(e) => setCfg({ ...cfg, proxy_port: Number(e.target.value) })}
+                className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-3 py-2 font-mono text-white"
+              />
+            </label>
+            <div className="p-2.5 rounded-lg bg-[#070b14] border border-slate-800 text-[11px] text-slate-400 leading-snug">
+              Multi-adapter hosts (VMware, Hyper-V, LAN): replies automatically advertise each
+              adapter&apos;s own IP.
+            </div>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
+            <label className="space-y-1">
+              <span className="text-slate-400">Server / Next-Server IP</span>
+              <input
+                value={cfg.server_ip}
+                onChange={(e) => setCfg({ ...cfg, server_ip: e.target.value })}
+                className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-3 py-2 font-mono text-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Subnet Mask</span>
+              <input
+                value={cfg.subnet_mask}
+                onChange={(e) => setCfg({ ...cfg, subnet_mask: e.target.value })}
+                className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-3 py-2 font-mono text-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Pool Start IP</span>
+              <input
+                value={cfg.pool_start}
+                onChange={(e) => setCfg({ ...cfg, pool_start: e.target.value })}
+                className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-3 py-2 font-mono text-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Pool End IP</span>
+              <input
+                value={cfg.pool_end}
+                onChange={(e) => setCfg({ ...cfg, pool_end: e.target.value })}
+                className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-3 py-2 font-mono text-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Default Gateway (Option 3)</span>
+              <input
+                value={cfg.router}
+                onChange={(e) => setCfg({ ...cfg, router: e.target.value })}
+                className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-3 py-2 font-mono text-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">DNS Servers (Option 6)</span>
+              <input
+                value={dnsText}
+                onChange={(e) => setDnsText(e.target.value)}
+                className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-3 py-2 font-mono text-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Domain Name (Option 15)</span>
+              <input
+                value={cfg.domain_name}
+                onChange={(e) => setCfg({ ...cfg, domain_name: e.target.value })}
+                className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-3 py-2 font-mono text-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Lease Duration (seconds)</span>
+              <input
+                type="number"
+                value={cfg.lease_time_secs}
+                onChange={(e) => setCfg({ ...cfg, lease_time_secs: Number(e.target.value) })}
+                className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-3 py-2 font-mono text-white"
+              />
+            </label>
+          </div>
+        )}
 
         <label className="inline-flex items-center gap-2 text-xs text-slate-300">
           <input
@@ -486,4 +512,4 @@ export default function DhcpPage({ overview, onRefresh, notify }: Props) {
       </div>
     </div>
   );
-}
+});
