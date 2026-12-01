@@ -214,6 +214,78 @@ export interface NetBootEntry {
   smb_share: string;
   smb_user: string;
   smb_password: string;
+  /** Unattended-install form; NetBork generates the answer file from it when `enabled`. */
+  unattend: UnattendForm;
+}
+
+export type UnattendPartitionMode = 'interactive' | 'wipe_disk';
+
+export interface UnattendForm {
+  enabled: boolean;
+  ui_language: string;
+  input_locale: string;
+  system_locale: string;
+  user_locale: string;
+  time_zone: string;
+  image_name: string;
+  image_index: number;
+  product_key: string;
+  computer_name: string;
+  owner: string;
+  organization: string;
+  username: string;
+  password: string;
+  administrator: boolean;
+  autologon: boolean;
+  autologon_count: number;
+  skip_oobe: boolean;
+  network_location: string;
+  enable_rdp: boolean;
+  first_logon_commands: string[];
+  partition_mode: UnattendPartitionMode;
+  target_disk: number;
+  /** Windows partition size in GB; 0 = all remaining space. */
+  windows_size_gb: number;
+  windows_label: string;
+  efi_size_mb: number;
+  reserved_size_mb: number;
+  force_wipe: boolean;
+  remove_staging_after_install: boolean;
+}
+
+export interface WimImage {
+  index: number;
+  name: string;
+  description: string;
+  edition_id: string;
+  total_bytes: number;
+}
+
+/** GET /api/netboot/entries/{id}/windows-info */
+export interface WindowsInfo {
+  entry_id: string;
+  extracted_tree: boolean;
+  install_image: { file: string; bytes: number } | null;
+  images: WimImage[];
+  images_error: string | null;
+  iso_answer_file: boolean;
+  iso_answer_file_bytes: number | null;
+  active_answer_source: 'override' | 'form' | 'iso' | null;
+  ftp_staging_ready: boolean;
+  ftp_staging_reason: string | null;
+}
+
+export interface UnattendPreviewLayout {
+  layout: 'gpt' | 'mbr';
+  windows_partition_id: number;
+  xml: string;
+  warnings: string[];
+}
+
+/** POST /api/netboot/unattend/preview */
+export interface UnattendPreview {
+  gpt: UnattendPreviewLayout;
+  mbr: UnattendPreviewLayout;
 }
 
 export interface MacBootBinding {

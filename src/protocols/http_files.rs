@@ -133,6 +133,33 @@ pub async fn run_http_server(
     Ok(())
 }
 
+/// iPXE scripts embed absolute URLs for kernels, initrds and WIMs. On a multi-adapter host a fixed
+/// advertise address is unreachable for clients on other networks (a VM on a VMware host-only
+/// network cannot reach the Wi-Fi address), so when the admin has not pinned `netboot.http_base_url`
+/// we use the `Host:` the client itself connected to, which by definition works for that client.
+fn effective_request_base(cfg: &crate::config::AppConfig, headers: &HeaderMap) -> String {
+    if !cfg.netboot.http_base_url.trim().is_empty() {
+        return cfg.effective_http_base_url();
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|h| is_safe_host(h));
+    match host {
+        Some(h) => format!("http://{}", h),
+        None => cfg.effective_http_base_url(),
+    }
+}
+
+/// `host` or `host:port` made only of characters valid in a hostname / IPv4 / bracketed IPv6.
+fn is_safe_host(h: &str) -> bool {
+    !h.is_empty()
+        && h.len() <= 255
+        && h.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+}
+
 pub async fn handle_request(
     state: Arc<AppState>,
     peer: SocketAddr,
@@ -171,7 +198,8 @@ pub async fn handle_request(
     if method == Method::GET || method == Method::HEAD {
         if decoded_path == "/netboot/boot.ipxe" || decoded_path == "/boot.ipxe" {
             let query = uri.query().unwrap_or("");
-            let script = crate::protocols::netboot::generate_ipxe_menu(&cfg_guard, query);
+            let base = effective_request_base(&cfg_guard, req.headers());
+            let script = crate::protocols::netboot::generate_ipxe_menu_with_base(&cfg_guard, query, &base);
             drop(cfg_guard);
             state.counters.netboot_boots.fetch_add(1, Ordering::Relaxed);
             state
@@ -186,7 +214,9 @@ pub async fn handle_request(
         }
         if let Some(rest) = decoded_path.strip_prefix("/netboot/entry/") {
             if let Some(entry_id) = rest.strip_suffix(".ipxe") {
-                let script = crate::protocols::netboot::generate_entry_script(&cfg_guard, entry_id);
+                let base = effective_request_base(&cfg_guard, req.headers());
+                let script =
+                    crate::protocols::netboot::generate_entry_script_with_base(&cfg_guard, entry_id, &base);
                 drop(cfg_guard);
                 if let Some(script) = script {
                     state.counters.netboot_boots.fetch_add(1, Ordering::Relaxed);
@@ -205,8 +235,18 @@ pub async fn handle_request(
         }
         if let Some(rest) = decoded_path.strip_prefix("/netboot/winpe/") {
             if let Some((entry_id, filename)) = rest.split_once('/') {
-                let content =
-                    crate::protocols::netboot::generate_winpe_virtual_file(&cfg_guard, entry_id, filename);
+                if filename.eq_ignore_ascii_case("autounattend.xml") {
+                    let bytes = crate::protocols::netboot::winpe_answer_file_bytes(&cfg_guard, entry_id);
+                    drop(cfg_guard);
+                    return match bytes {
+                        Some(b) => bytes_response(StatusCode::OK, "application/xml", b, method == Method::HEAD),
+                        None => simple_response(StatusCode::NOT_FOUND, "No answer file for this profile"),
+                    };
+                }
+                let base = effective_request_base(&cfg_guard, req.headers());
+                let content = crate::protocols::netboot::generate_winpe_virtual_file_with_base(
+                    &cfg_guard, entry_id, filename, &base,
+                );
                 drop(cfg_guard);
                 if let Some(content) = content {
                     return text_response(StatusCode::OK, "text/plain; charset=utf-8", content, method == Method::HEAD);
@@ -878,6 +918,18 @@ fn format_size(bytes: u64) -> String {
         format!("{} B", bytes)
     } else {
         format!("{:.1} {}", val, UNITS[idx])
+    }
+}
+
+fn bytes_response(status: StatusCode, content_type: &str, body: Vec<u8>, is_head: bool) -> Response<Body> {
+    let resp = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, HeaderValue::from_str(content_type).unwrap())
+        .header(header::CONTENT_LENGTH, body.len().to_string());
+    if is_head {
+        resp.body(Body::empty()).unwrap()
+    } else {
+        resp.body(Body::from(body)).unwrap()
     }
 }
 

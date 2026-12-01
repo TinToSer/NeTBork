@@ -5,3 +5,5 @@ pub mod http_files;
 pub mod iso_reader;
 pub mod netboot;
 pub mod tftp;
+pub mod unattend;
+pub mod winpe;

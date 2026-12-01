@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { memo, useCallback, useEffect, useState } from 'react';
 import {
   Globe,
   Play,
@@ -22,7 +22,7 @@ interface Props {
   notify: (kind: 'ok' | 'err', text: string) => void;
 }
 
-export default function DnsPage({ liveLogs, overview, onRefresh, notify }: Props) {
+export default memo(function DnsPage({ liveLogs, overview, onRefresh, notify }: Props) {
   const [cfg, setCfg] = useState<DnsConfig | null>(null);
   const [cacheCount, setCacheCount] = useState(0);
   const [histLogs, setHistLogs] = useState<DnsQueryLogEntry[]>([]);
@@ -526,4 +526,4 @@ export default function DnsPage({ liveLogs, overview, onRefresh, notify }: Props
       </div>
     </div>
   );
-}
+});

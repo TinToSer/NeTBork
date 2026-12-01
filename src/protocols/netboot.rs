@@ -1,12 +1,39 @@
-use crate::config::{AppConfig, NetBootEntry, NetBootOsType};
+use crate::config::{AppConfig, NetBootEntry, NetBootOsType, UnattendForm};
 use crate::net_utils::normalize_mac;
 use crate::protocols::iso_reader::{IsoArchive, IsoInspectionResult, ProgressSink};
+use crate::protocols::unattend::{build_answer_file, AnswerFile, Layout};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 use uuid::Uuid;
+
+/// Cache `(size, mtime) -> sha256` for bootloader assets so `GET /api/netboot` never re-reads
+/// and re-hashes megabytes of unchanged binaries on every page load.
+static BOOTLOADER_HASH_CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, Option<SystemTime>, String)>>> =
+    OnceLock::new();
+
+fn cached_sha256(path: &Path, size: u64, mtime: Option<SystemTime>) -> Option<String> {
+    let cache = BOOTLOADER_HASH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((s, mt, hash)) = guard.get(path) {
+            if *s == size && *mt == mtime {
+                return Some(hash.clone());
+            }
+        }
+    }
+    let data = std::fs::read(path).ok()?;
+    let mut h = Sha256::new();
+    h.update(&data);
+    let digest = hex::encode(h.finalize());
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(path.to_path_buf(), (size, mtime, digest.clone()));
+    }
+    Some(digest)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootloaderAssetInfo {
@@ -68,12 +95,9 @@ pub fn list_bootloader_assets(cfg: &AppConfig) -> Vec<BootloaderAssetInfo> {
             let path = dir.join(filename);
             let (installed, size_bytes, sha256) = if path.is_file() {
                 let meta = std::fs::metadata(&path).ok();
-                let size = meta.map(|m| m.len());
-                let hash = std::fs::read(&path).ok().map(|data| {
-                    let mut h = Sha256::new();
-                    h.update(&data);
-                    hex::encode(h.finalize())
-                });
+                let size = meta.as_ref().map(|m| m.len());
+                let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+                let hash = size.and_then(|s| cached_sha256(&path, s, mtime));
                 (true, size, hash)
             } else {
                 (false, None, None)
@@ -176,7 +200,7 @@ fn parse_query_params(query: &str) -> HashMap<String, String> {
     map
 }
 
-fn clean_http_rel(path: &str) -> String {
+pub(crate) fn clean_http_rel(path: &str) -> String {
     path.replace('\\', "/").trim_start_matches('/').to_string()
 }
 
@@ -184,6 +208,11 @@ fn clean_http_rel(path: &str) -> String {
 /// Automatically honours per-MAC boot pinning so specific machines can auto-boot straight into Linux or Windows!
 pub fn generate_ipxe_menu(cfg: &AppConfig, query: &str) -> String {
     let base = cfg.effective_http_base_url();
+    generate_ipxe_menu_with_base(cfg, query, &base)
+}
+
+/// Same as [`generate_ipxe_menu`], using an explicit HTTP base URL without cloning `AppConfig`.
+pub fn generate_ipxe_menu_with_base(cfg: &AppConfig, query: &str, base: &str) -> String {
     let params = parse_query_params(query);
 
     // Check MAC auto-boot pinning (explicit mac_bindings or DHCP reservation boot_entry_id)
@@ -204,7 +233,7 @@ pub fn generate_ipxe_menu(cfg: &AppConfig, query: &str) -> String {
                 });
 
             if let Some(entry_id) = pinned_id {
-                if let Some(script) = generate_entry_script(cfg, &entry_id) {
+                if let Some(script) = generate_entry_script_with_base(cfg, &entry_id, base) {
                     return format!(
                         "#!ipxe\n# Auto-booting pinned profile '{}' for MAC {}\necho NetBork: Auto-booting pinned profile {} for {}...\n{}",
                         entry_id,
@@ -339,8 +368,13 @@ pub fn generate_ipxe_menu(cfg: &AppConfig, query: &str) -> String {
 
 /// Generates an executable iPXE script for a specific NetBoot entry.
 pub fn generate_entry_script(cfg: &AppConfig, entry_id: &str) -> Option<String> {
-    let entry = cfg.netboot.entries.iter().find(|e| e.id == entry_id)?;
     let base = cfg.effective_http_base_url();
+    generate_entry_script_with_base(cfg, entry_id, &base)
+}
+
+/// Same as [`generate_entry_script`], using an explicit HTTP base URL without cloning `AppConfig`.
+pub fn generate_entry_script_with_base(cfg: &AppConfig, entry_id: &str, base: &str) -> Option<String> {
+    let entry = cfg.netboot.entries.iter().find(|e| e.id == entry_id)?;
 
     let mut s = String::new();
     s.push_str("#!ipxe\n");
@@ -435,11 +469,24 @@ pub fn generate_entry_script(cfg: &AppConfig, entry_id: &str) -> Option<String> 
                     entry.id
                 ));
             }
-            if !entry.autounattend_xml.trim().is_empty() {
-                s.push_str(&format!(
-                    "initrd --name autounattend.xml ${{base}}/netboot/winpe/{}/autounattend.xml autounattend.xml\n",
-                    entry.id
-                ));
+            match answer_source(cfg, entry) {
+                Some(AnswerSource::Override) | Some(AnswerSource::Iso) => {
+                    s.push_str(&format!(
+                        "initrd --name autounattend.xml ${{base}}/netboot/winpe/{}/autounattend.xml autounattend.xml\n",
+                        entry.id
+                    ));
+                }
+                Some(AnswerSource::Form) => {
+                    // One generated file per firmware layout; startnet.cmd picks the right one.
+                    for tag in ["gpt", "mbr"] {
+                        s.push_str(&format!(
+                            "initrd --name autounattend-{tag}.xml ${{base}}/netboot/winpe/{}/autounattend-{tag}.xml autounattend-{tag}.xml\n",
+                            entry.id,
+                            tag = tag
+                        ));
+                    }
+                }
+                None => {}
             }
             if !bcd.is_empty() {
                 s.push_str(&format!("initrd --name BCD ${{base}}/{} BCD\n", bcd));
@@ -470,129 +517,92 @@ pub fn generate_entry_script(cfg: &AppConfig, entry_id: &str) -> Option<String> 
 /// Generates dynamic virtual WinPE startup files (`winpeshl.ini`, `startnet.cmd`, `autounattend.xml`)
 /// that `wimboot` injects directly into `X:\Windows\System32\` in RAM without editing `boot.wim`.
 pub fn generate_winpe_virtual_file(cfg: &AppConfig, entry_id: &str, filename: &str) -> Option<String> {
-    let entry = cfg.netboot.entries.iter().find(|e| e.id == entry_id)?;
     let base = cfg.effective_http_base_url();
-    let share_rel = clean_http_rel(&entry.install_share_path);
-    let share_url = format!("{}/{}", base, share_rel);
+    generate_winpe_virtual_file_with_base(cfg, entry_id, filename, &base)
+}
+
+/// Same as [`generate_winpe_virtual_file`], using an explicit HTTP base URL without cloning `AppConfig`.
+pub fn generate_winpe_virtual_file_with_base(
+    cfg: &AppConfig,
+    entry_id: &str,
+    filename: &str,
+    base: &str,
+) -> Option<String> {
+    let entry = cfg.netboot.entries.iter().find(|e| e.id == entry_id)?;
 
     match filename.to_lowercase().as_str() {
         "winpeshl.ini" => Some("[LaunchApps]\r\n\"startnet.cmd\"\r\n".to_string()),
-        "startnet.cmd" => {
-            let unattend_flag = if !entry.autounattend_xml.trim().is_empty() {
-                " /unattend:X:\\Windows\\System32\\autounattend.xml"
-            } else {
-                ""
-            };
-            // Stock WinPE has no WebClient service (so no WebDAV mounts) and no HTTP client
-            // (no curl/PowerShell/bitsadmin) — verified on real Windows 10 PE. An SMB share is
-            // the reliable network install source, so it is tried first when configured.
-            let smb = entry.smb_share.trim().replace('/', "\\");
-            let smb_block = if smb.is_empty() {
-                String::new()
-            } else {
-                let creds = if entry.smb_user.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        " \"{}\" /user:\"{}\"",
-                        cmd_quoted(&entry.smb_password),
-                        cmd_quoted(entry.smb_user.trim())
-                    )
-                };
-                format!(
-                    "echo Mapping SMB installation source {echo_smb} to Z: ...\r\n\
-                     net use Z: \"{smb}\"{creds} /persistent:no\r\n\
-                     dir Z:\\ >nul 2>&1\r\n\
-                     if not errorlevel 1 goto :mapped\r\n\
-                     echo [WARN] SMB mapping failed; trying WebDAV next.\r\n",
-                    echo_smb = cmd_echo(&smb),
-                    smb = cmd_quoted(&smb),
-                    creds = creds
-                )
-            };
-            let share_hint = if share_rel.is_empty() {
-                "the extracted ISO root".to_string()
-            } else {
-                format!("[NetBork shared files]\\{}", share_rel.replace('/', "\\"))
-            };
-            let cmd = format!(
-                "@echo off\r\n\
-                 echo ============================================================\r\n\
-                 echo   NetBork Windows Network Setup Bootstrapper\r\n\
-                 echo   Profile: {name}\r\n\
-                 echo ============================================================\r\n\
-                 echo Initializing WinPE network stack...\r\n\
-                 wpeinit\r\n\
-                 ping -n 4 127.0.0.1 >nul\r\n\
-                 {smb_block}\
-                 echo Trying NetBork WebDAV source {echo_url} ...\r\n\
-                 net use Z: \"{url}\" /persistent:no >nul 2>&1\r\n\
-                 dir Z:\\ >nul 2>&1\r\n\
-                 if not errorlevel 1 goto :mapped\r\n\
-                 goto :nosource\r\n\
-                 :mapped\r\n\
-                 if exist Z:\\setup.exe (\r\n\
-                     echo Launching Windows Setup from Z:\\setup.exe ...\r\n\
-                     Z:\\setup.exe{unattend}\r\n\
-                     goto :eof\r\n\
-                 )\r\n\
-                 if exist Z:\\sources\\setup.exe (\r\n\
-                     echo Launching Windows Setup from Z:\\sources\\setup.exe ...\r\n\
-                     Z:\\sources\\setup.exe{unattend}\r\n\
-                     goto :eof\r\n\
-                 )\r\n\
-                 echo [WARN] Z: is mapped but has no setup.exe - point the share at the extracted ISO root.\r\n\
-                 goto :shell\r\n\
-                 :nosource\r\n\
-                 echo.\r\n\
-                 echo [INFO] No Windows installation source could be mapped.\r\n\
-                 echo        Stock WinPE cannot mount HTTP/WebDAV shares and has no HTTP client.\r\n\
-                 echo        Share this folder over SMB: {hint}\r\n\
-                 echo        then set the SMB install share on this NetBork profile, or map it by hand:\r\n\
-                 echo            net use Z: \\\\SERVER\\SHARE   then   Z:\\setup.exe\r\n\
-                 :shell\r\n\
-                 echo Dropping to interactive WinPE command prompt...\r\n\
-                 cmd.exe\r\n",
-                name = cmd_echo(&entry.name),
-                smb_block = smb_block,
-                echo_url = cmd_echo(&share_url),
-                url = cmd_quoted(&share_url),
-                hint = cmd_echo(&share_hint),
-                unattend = unattend_flag
-            );
-            Some(cmd)
+        "startnet.cmd" => Some(crate::protocols::winpe::startnet_cmd(cfg, entry, base)),
+        "autounattend.xml" => winpe_answer_file_bytes(cfg, entry_id)
+            .map(|b| String::from_utf8_lossy(&b).into_owned()),
+        other => {
+            // autounattend-gpt.xml / autounattend-mbr.xml: generated from the unattended-install form.
+            let layout = other
+                .strip_prefix("autounattend-")
+                .and_then(|r| r.strip_suffix(".xml"))
+                .and_then(Layout::from_tag)?;
+            winpe_generated_answer_file(cfg, entry_id, layout).map(|a| a.xml)
         }
-        "autounattend.xml" => {
-            if entry.autounattend_xml.trim().is_empty() {
-                None
-            } else {
-                Some(entry.autounattend_xml.clone())
-            }
-        }
-        _ => None,
     }
 }
 
-/// Escapes text for an unquoted `echo` in a .cmd file (metacharacters + `%` expansion).
-fn cmd_echo(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '^' | '&' | '|' | '<' | '>' | '(' | ')' => {
-                out.push('^');
-                out.push(c);
-            }
-            '%' => out.push_str("%%"),
-            '\r' | '\n' => {}
-            _ => out.push(c),
-        }
-    }
-    out
+/// Where the answer file Setup receives comes from. Precedence: an explicit raw override on the
+/// profile, then the unattended-install form (when enabled), then the ISO's own `autounattend.xml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnswerSource {
+    Override,
+    Form,
+    Iso,
 }
 
-/// Escapes text placed inside double quotes in a .cmd file (only `%` expands there; `"` can't be nested).
-fn cmd_quoted(s: &str) -> String {
-    s.replace('"', "").replace('%', "%%").replace(['\r', '\n'], "")
+pub(crate) fn answer_source(cfg: &AppConfig, entry: &NetBootEntry) -> Option<AnswerSource> {
+    if !entry.autounattend_xml.trim().is_empty() {
+        Some(AnswerSource::Override)
+    } else if entry.unattend.enabled {
+        Some(AnswerSource::Form)
+    } else if iso_answer_file(cfg, entry).is_some() {
+        Some(AnswerSource::Iso)
+    } else {
+        None
+    }
+}
+
+/// The answer file Windows Setup would find at the root of the installation media: the
+/// `autounattend.xml` of the extracted ISO (matched case-insensitively, capped at 1 MiB).
+pub(crate) fn iso_answer_file(cfg: &AppConfig, entry: &NetBootEntry) -> Option<std::path::PathBuf> {
+    let rel = clean_http_rel(&entry.install_share_path);
+    if rel.is_empty() {
+        return None;
+    }
+    let dir = Path::new(&cfg.http_files.root_dir).join(rel);
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .find(|e| {
+            e.file_name().to_string_lossy().eq_ignore_ascii_case("autounattend.xml")
+                && e.file_type().map(|t| t.is_file()).unwrap_or(false)
+        })
+        .map(|e| e.path())
+        .filter(|p| std::fs::metadata(p).map(|m| m.len() <= 1_048_576).unwrap_or(false))
+}
+
+/// Exact bytes of the raw answer file to inject into Windows PE as `autounattend.xml`: an explicit
+/// profile override, otherwise the ISO's own file served untouched (encoding and BOM preserved) so a
+/// customised ISO behaves in a network install exactly as it does from DVD or USB. `None` when the
+/// form is the active source (it uses the per-layout files instead).
+pub fn winpe_answer_file_bytes(cfg: &AppConfig, entry_id: &str) -> Option<Vec<u8>> {
+    let entry = cfg.netboot.entries.iter().find(|e| e.id == entry_id)?;
+    match answer_source(cfg, entry)? {
+        AnswerSource::Override => Some(entry.autounattend_xml.clone().into_bytes()),
+        AnswerSource::Iso => std::fs::read(iso_answer_file(cfg, entry)?).ok(),
+        AnswerSource::Form => None,
+    }
+}
+
+/// The answer file generated from the unattended-install form for one firmware layout.
+pub fn winpe_generated_answer_file(cfg: &AppConfig, entry_id: &str, layout: Layout) -> Option<AnswerFile> {
+    let entry = cfg.netboot.entries.iter().find(|e| e.id == entry_id)?;
+    (answer_source(cfg, entry)? == AnswerSource::Form).then(|| build_answer_file(&entry.unattend, layout))
 }
 
 fn sanitize_label(id: &str) -> String {
@@ -752,6 +762,7 @@ pub fn import_iso_image(
             smb_share: String::new(),
             smb_user: String::new(),
             smb_password: String::new(),
+            unattend: UnattendForm::default(),
         }
     } else {
         let k_rel = inspection
@@ -802,6 +813,7 @@ pub fn import_iso_image(
             smb_share: String::new(),
             smb_user: String::new(),
             smb_password: String::new(),
+            unattend: UnattendForm::default(),
         }
     };
 
