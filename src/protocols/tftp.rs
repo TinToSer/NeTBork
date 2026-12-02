@@ -98,28 +98,37 @@ fn parse_rq_packet(packet: &[u8]) -> Option<(u16, String, String, HashMap<String
     Some((opcode, filename, mode, opts))
 }
 
-fn resolve_tftp_read_path(cfg: &AppConfig, req_name: &str) -> Option<PathBuf> {
+/// Resolves a TFTP filename the exact same way the TFTP server serves RRQs, returning the matched
+/// disk path and which root provided it (`"tftp"`, `"bootloaders"`, or `"files"`).
+pub fn locate_tftp_file(cfg: &AppConfig, req_name: &str) -> Option<(PathBuf, &'static str)> {
     let cleaned = req_name.replace('\\', "/").trim_start_matches('/').to_string();
+    if cleaned.is_empty() {
+        return None;
+    }
     // 1. Primary TFTP root
     if let Ok(p) = safe_join(Path::new(&cfg.tftp.root_dir), &cleaned) {
         if p.is_file() {
-            return Some(p);
+            return Some((p, "tftp"));
         }
     }
     // 2. NetBoot bootloaders directory (allows PXE to request `undionly.kpxe`, `ipxe.efi`, `wimboot`, etc.)
     let stripped_boot = cleaned.strip_prefix("bootloaders/").unwrap_or(&cleaned);
     if let Ok(p) = safe_join(&cfg.bootloaders_dir(), stripped_boot) {
         if p.is_file() {
-            return Some(p);
+            return Some((p, "bootloaders"));
         }
     }
     // 3. Fallback to HTTP file root for seamless shared NetBoot / WDS files
     if let Ok(p) = safe_join(Path::new(&cfg.http_files.root_dir), &cleaned) {
         if p.is_file() {
-            return Some(p);
+            return Some((p, "files"));
         }
     }
     None
+}
+
+fn resolve_tftp_read_path(cfg: &AppConfig, req_name: &str) -> Option<PathBuf> {
+    locate_tftp_file(cfg, req_name).map(|(p, _)| p)
 }
 
 /// Where RRQ data blocks come from: a shared cached buffer (hot boot files) or the file on disk.

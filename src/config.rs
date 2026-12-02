@@ -152,10 +152,22 @@ pub struct DhcpReservation {
     pub boot_entry_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NetBootMode {
+    /// NetBoot Studio (iPXE): chains PXE ROM -> iPXE -> dynamic HTTP menu (`/netboot/boot.ipxe`).
+    #[default]
+    IpxeStudio,
+    /// Classic PXE / Custom TFTP: advertises custom per-arch bootfiles (e.g. `lpxelinux.0`,
+    /// `pxelinux.0`, `syslinux.efi`, `grubx64.efi`) directly over TFTP, bypassing iPXE menu hijack.
+    ClassicTftp,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetBootConfig {
     pub enabled: bool,
+    pub mode: NetBootMode,
     pub menu_title: String,
     pub menu_timeout_ms: u32,
     pub default_entry_id: Option<String>,
@@ -165,6 +177,17 @@ pub struct NetBootConfig {
     pub uefi_ia32_bootfile: String,
     pub uefi_arm64_bootfile: String,
     pub uefi_http_boot_enabled: bool,
+    // Classic TFTP / Custom PXE settings (used when `mode == NetBootMode::ClassicTftp`)
+    pub classic_bios_bootfile: String,
+    pub classic_uefi_x64_bootfile: String,
+    pub classic_uefi_ia32_bootfile: String,
+    pub classic_uefi_arm64_bootfile: String,
+    /// Optional RFC 5071 DHCP Option 209 (`pxelinux.configfile`). Empty = omit (default search).
+    pub classic_pxelinux_configfile: String,
+    /// Optional RFC 5071 DHCP Option 210 (`pxelinux.pathprefix`). Supports `${server_ip}` & `${http_base}`.
+    pub classic_pxelinux_pathprefix: String,
+    /// Optional RFC 5071 DHCP Option 211 (`pxelinux.reboottime`, seconds).
+    pub classic_pxelinux_reboottime: Option<u32>,
     pub entries: Vec<NetBootEntry>,
     pub mac_bindings: Vec<MacBootBinding>,
 }
@@ -176,6 +199,7 @@ pub enum NetBootOsType {
     LinuxLiveIso,
     WindowsWimboot,
     WindowsPeSetup,
+    TftpChainload,
     CustomIpxe,
     SanBoot,
     LocalDisk,
@@ -218,6 +242,15 @@ pub struct NetBootEntry {
     pub custom_script: String,
     #[serde(default)]
     pub san_url: String,
+    // Classic TFTP / PXELINUX chainload fields (BIOS & optional UEFI bootfiles + RFC 5071 opts)
+    #[serde(default)]
+    pub tftp_bootfile: String,
+    #[serde(default)]
+    pub tftp_uefi_bootfile: String,
+    #[serde(default)]
+    pub pxelinux_configfile: String,
+    #[serde(default)]
+    pub pxelinux_pathprefix: String,
     // Windows Setup install source over SMB (stock WinPE cannot mount HTTP/WebDAV shares)
     #[serde(default)]
     pub smb_share: String,
@@ -436,6 +469,7 @@ impl AppConfig {
             },
             netboot: NetBootConfig {
                 enabled: true,
+                mode: NetBootMode::IpxeStudio,
                 menu_title: "NetBork Universal Network Boot".to_string(),
                 menu_timeout_ms: 15000,
                 default_entry_id: Some("local-disk".to_string()),
@@ -445,6 +479,13 @@ impl AppConfig {
                 uefi_ia32_bootfile: "ipxe-ia32.efi".to_string(),
                 uefi_arm64_bootfile: "ipxe-arm64.efi".to_string(),
                 uefi_http_boot_enabled: true,
+                classic_bios_bootfile: "lpxelinux.0".to_string(),
+                classic_uefi_x64_bootfile: "syslinux.efi".to_string(),
+                classic_uefi_ia32_bootfile: String::new(),
+                classic_uefi_arm64_bootfile: String::new(),
+                classic_pxelinux_configfile: String::new(),
+                classic_pxelinux_pathprefix: String::new(),
+                classic_pxelinux_reboottime: None,
                 entries: vec![
                     NetBootEntry {
                         id: "local-disk".to_string(),
@@ -465,6 +506,10 @@ impl AppConfig {
                         inject_winpe_script: false,
                         custom_script: String::new(),
                         san_url: String::new(),
+                        tftp_bootfile: String::new(),
+                        tftp_uefi_bootfile: String::new(),
+                        pxelinux_configfile: String::new(),
+                        pxelinux_pathprefix: String::new(),
                         smb_share: String::new(),
                         smb_user: String::new(),
                         smb_password: String::new(),
@@ -489,6 +534,10 @@ impl AppConfig {
                         inject_winpe_script: false,
                         custom_script: String::new(),
                         san_url: String::new(),
+                        tftp_bootfile: String::new(),
+                        tftp_uefi_bootfile: String::new(),
+                        pxelinux_configfile: String::new(),
+                        pxelinux_pathprefix: String::new(),
                         smb_share: String::new(),
                         smb_user: String::new(),
                         smb_password: String::new(),
@@ -513,6 +562,10 @@ impl AppConfig {
                         inject_winpe_script: true,
                         custom_script: String::new(),
                         san_url: String::new(),
+                        tftp_bootfile: String::new(),
+                        tftp_uefi_bootfile: String::new(),
+                        pxelinux_configfile: String::new(),
+                        pxelinux_pathprefix: String::new(),
                         smb_share: String::new(),
                         smb_user: String::new(),
                         smb_password: String::new(),

@@ -8,8 +8,9 @@ use crate::jobs::spawn_job;
 use crate::protocols::netboot::{answer_source, iso_answer_file, AnswerSource};
 use crate::protocols::unattend::{build_answer_file, read_wim_images, Layout};
 use crate::protocols::netboot::{
-    download_bootloader_asset, generate_entry_script, generate_ipxe_menu, import_iso_image,
-    is_known_bootloader, list_bootloader_assets,
+    default_pxelinux_cfg_template, download_bootloader_asset, generate_entry_script,
+    generate_ipxe_menu, import_iso_image, inspect_classic_tftp, is_known_bootloader,
+    list_bootloader_assets,
 };
 use crate::state::AppState;
 use crate::supervisor::ServiceKind;
@@ -72,6 +73,12 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/netboot/iso/inspect", post(inspect_iso_api))
         .route("/netboot/iso/import", post(import_iso_api))
         .route("/netboot/preview", get(preview_netboot))
+        .route(
+            "/netboot/tftp/pxelinux-cfg",
+            get(get_pxelinux_cfg)
+                .put(put_pxelinux_cfg)
+                .delete(delete_pxelinux_cfg),
+        )
         // Unattended-install wizard helpers
         .route("/netboot/entries/{id}/windows-info", get(windows_info))
         .route("/netboot/unattend/preview", post(unattend_preview))
@@ -698,8 +705,9 @@ async fn get_netboot_state(State(state): State<Arc<AppState>>) -> Json<serde_jso
     let menu_preview = generate_ipxe_menu(&cfg, "");
     let nb_cfg = cfg.netboot.clone();
 
-    let (bootloaders, isos) = tokio::task::spawn_blocking(move || {
+    let (bootloaders, isos, classic_tftp) = tokio::task::spawn_blocking(move || {
         let bootloaders = list_bootloader_assets(&cfg);
+        let classic_tftp = inspect_classic_tftp(&cfg);
         // Discover .iso files inside the HTTP root directory, skipping extracted ISO trees under
         // `netboot/images` (which can hold thousands of extracted Windows setup files).
         let root = PathBuf::from(&cfg.http_files.root_dir);
@@ -725,17 +733,21 @@ async fn get_netboot_state(State(state): State<Arc<AppState>>) -> Json<serde_jso
                 }
             }
         }
-        (bootloaders, isos)
+        (bootloaders, isos, classic_tftp)
     })
     .await
-    .unwrap_or_default();
+    .unwrap_or_else(|_| {
+        let fallback_cfg = AppConfig::default();
+        (Vec::new(), Vec::new(), inspect_classic_tftp(&fallback_cfg))
+    });
 
     Json(json!({
         "config": nb_cfg,
         "http_base_url": http_base_url,
         "bootloaders": bootloaders,
         "isos": isos,
-        "menu_preview": menu_preview
+        "menu_preview": menu_preview,
+        "classic_tftp": classic_tftp
     }))
 }
 
@@ -1062,6 +1074,105 @@ async fn preview_netboot(
         generate_ipxe_menu(&cfg, &qs)
     };
     Json(json!({ "script": script }))
+}
+
+#[derive(Deserialize)]
+struct PxelinuxCfgQuery {
+    file: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PxelinuxCfgBody {
+    file: String,
+    content: String,
+}
+
+fn sanitize_pxelinux_cfg_name(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Err("Invalid pxelinux.cfg filename");
+    }
+    Ok(trimmed.to_string())
+}
+
+async fn get_pxelinux_cfg(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PxelinuxCfgQuery>,
+) -> ApiResult<serde_json::Value> {
+    let cfg = state.config.read().await.clone();
+    let file = sanitize_pxelinux_cfg_name(q.file.as_deref().unwrap_or("default"))
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    let cfg_dir = PathBuf::from(&cfg.tftp.root_dir).join("pxelinux.cfg");
+    let target = safe_join(&cfg_dir, &file).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    let template = default_pxelinux_cfg_template(&cfg.effective_http_base_url());
+    let (exists, content) = if target.is_file() {
+        let txt = tokio::fs::read_to_string(&target)
+            .await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        (true, txt)
+    } else {
+        (false, String::new())
+    };
+    let status = inspect_classic_tftp(&cfg);
+    Ok(Json(json!({
+        "file": file,
+        "exists": exists,
+        "content": content,
+        "template": template,
+        "files": status.pxelinux_cfg_files
+    })))
+}
+
+async fn put_pxelinux_cfg(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PxelinuxCfgBody>,
+) -> ApiResult<serde_json::Value> {
+    let file = sanitize_pxelinux_cfg_name(&body.file)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    if body.content.len() > 2 * 1024 * 1024 {
+        return Err(err_resp(StatusCode::PAYLOAD_TOO_LARGE, "Config file exceeds 2 MiB limit"));
+    }
+    let cfg = state.config.read().await.clone();
+    let cfg_dir = PathBuf::from(&cfg.tftp.root_dir).join("pxelinux.cfg");
+    tokio::fs::create_dir_all(&cfg_dir)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let target = safe_join(&cfg_dir, &file).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    tokio::fs::write(&target, body.content.as_bytes())
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    state
+        .emit_event(
+            "tftp",
+            "info",
+            None,
+            format!("Saved pxelinux.cfg/{} ({} bytes)", file, body.content.len()),
+        )
+        .await;
+    Ok(Json(json!({ "ok": true, "file": file })))
+}
+
+async fn delete_pxelinux_cfg(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PxelinuxCfgQuery>,
+) -> ApiResult<serde_json::Value> {
+    let file = sanitize_pxelinux_cfg_name(q.file.as_deref().unwrap_or(""))
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    let cfg = state.config.read().await.clone();
+    let cfg_dir = PathBuf::from(&cfg.tftp.root_dir).join("pxelinux.cfg");
+    let target = safe_join(&cfg_dir, &file).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    if target.is_file() {
+        tokio::fs::remove_file(&target)
+            .await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    }
+    Ok(Json(json!({ "ok": true, "file": file })))
 }
 
 async fn regenerate_tls(State(state): State<Arc<AppState>>) -> ApiResult<serde_json::Value> {

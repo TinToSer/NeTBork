@@ -1,4 +1,4 @@
-use crate::config::AppConfig;
+use crate::config::{AppConfig, NetBootMode};
 use crate::net_utils::{bind_udp_socket, format_mac_bytes, parse_mac_bytes};
 use crate::state::AppState;
 use crate::supervisor::ServiceKind;
@@ -96,11 +96,19 @@ pub struct FastDhcpSnapshot {
     pub pool_end_u32: u32,
     pub lease_time_secs: u32,
     pub pxe_enabled: bool,
+    pub netboot_mode: NetBootMode,
     pub uefi_http_boot_enabled: bool,
     pub bios_bootfile: String,
     pub uefi_x64_bootfile: String,
     pub uefi_ia32_bootfile: String,
     pub uefi_arm64_bootfile: String,
+    pub classic_bios_bootfile: String,
+    pub classic_uefi_x64_bootfile: String,
+    pub classic_uefi_ia32_bootfile: String,
+    pub classic_uefi_arm64_bootfile: String,
+    pub classic_pxelinux_configfile: String,
+    pub classic_pxelinux_pathprefix: String,
+    pub classic_pxelinux_reboottime: Option<u32>,
     pub http_base_url: String,
     /// True when the admin pinned `netboot.http_base_url`; otherwise the base follows the adapter
     /// the client talked to (multi-homed hosts).
@@ -211,11 +219,19 @@ impl FastDhcpSnapshot {
             pool_end_u32,
             lease_time_secs: cfg.dhcp.lease_time_secs,
             pxe_enabled: cfg.dhcp.pxe_enabled,
+            netboot_mode: cfg.netboot.mode,
             uefi_http_boot_enabled: cfg.netboot.uefi_http_boot_enabled,
             bios_bootfile: cfg.netboot.bios_bootfile.clone(),
             uefi_x64_bootfile: cfg.netboot.uefi_x64_bootfile.clone(),
             uefi_ia32_bootfile: cfg.netboot.uefi_ia32_bootfile.clone(),
             uefi_arm64_bootfile: cfg.netboot.uefi_arm64_bootfile.clone(),
+            classic_bios_bootfile: cfg.netboot.classic_bios_bootfile.clone(),
+            classic_uefi_x64_bootfile: cfg.netboot.classic_uefi_x64_bootfile.clone(),
+            classic_uefi_ia32_bootfile: cfg.netboot.classic_uefi_ia32_bootfile.clone(),
+            classic_uefi_arm64_bootfile: cfg.netboot.classic_uefi_arm64_bootfile.clone(),
+            classic_pxelinux_configfile: cfg.netboot.classic_pxelinux_configfile.clone(),
+            classic_pxelinux_pathprefix: cfg.netboot.classic_pxelinux_pathprefix.clone(),
+            classic_pxelinux_reboottime: cfg.netboot.classic_pxelinux_reboottime,
             http_base_url: cfg.effective_http_base_url(),
             http_base_explicit: !cfg.netboot.http_base_url.trim().is_empty(),
             http_port: cfg.http_files.port,
@@ -977,6 +993,19 @@ fn resolve_pxe_target_fast(
     req: &FastDhcpRequest<'_>,
     server_ip: Ipv4Addr,
 ) -> (String, Ipv4Addr, Option<&'static [u8]>) {
+    // Classic TFTP / Custom PXE mode: advertise per-arch bootfiles directly over TFTP
+    // (e.g. `lpxelinux.0`, `pxelinux.0`, `syslinux.efi`, `grubx64.efi`) and never hijack
+    // iPXE-native VM ROMs (QEMU, VirtualBox, Proxmox) into `/netboot/boot.ipxe`.
+    if snap.netboot_mode == NetBootMode::ClassicTftp {
+        let classic_file = match req.client_arch {
+            Some(0x0006) => snap.classic_uefi_ia32_bootfile.trim(),
+            Some(0x000B) | Some(0x0013) => snap.classic_uefi_arm64_bootfile.trim(),
+            Some(0x0007) | Some(0x0009) | Some(0x0010) => snap.classic_uefi_x64_bootfile.trim(),
+            _ => snap.classic_bios_bootfile.trim(),
+        };
+        return (classic_file.to_string(), server_ip, Some(b"PXEClient"));
+    }
+
     if req.is_ipxe() {
         let mac = format_mac_bytes(&req.mac);
         let arch_code = req.client_arch.unwrap_or(0);
@@ -1006,6 +1035,40 @@ fn resolve_pxe_target_fast(
     }
 
     (efi_file.to_string(), server_ip, Some(b"PXEClient"))
+}
+
+/// Emits RFC 5071 PXELINUX DHCP options (208 magic, 209 configfile, 210 pathprefix, 211 reboottime)
+/// when running in `ClassicTftp` mode and at least one option is configured.
+#[inline]
+fn push_pxelinux_options(
+    out_buf: &mut [u8; 576],
+    pos: &mut usize,
+    snap: &FastDhcpSnapshot,
+    server_ip: Ipv4Addr,
+) {
+    if snap.netboot_mode != NetBootMode::ClassicTftp {
+        return;
+    }
+    let cfg_file = snap.classic_pxelinux_configfile.trim();
+    let path_prefix_raw = snap.classic_pxelinux_pathprefix.trim();
+    let reboot_secs = snap.classic_pxelinux_reboottime.filter(|&s| s > 0);
+    if cfg_file.is_empty() && path_prefix_raw.is_empty() && reboot_secs.is_none() {
+        return;
+    }
+    // Option 208: PXELINUX magic (f1:00:74:7e) — required by RFC 5071 for 209-211 to take effect
+    push_stack_opt(out_buf, pos, 208, &[0xF1, 0x00, 0x74, 0x7E]);
+    if !cfg_file.is_empty() {
+        push_stack_opt(out_buf, pos, 209, cfg_file.as_bytes());
+    }
+    if !path_prefix_raw.is_empty() {
+        let expanded = path_prefix_raw
+            .replace("${server_ip}", &server_ip.to_string())
+            .replace("${http_base}", &http_base_for(snap, server_ip));
+        push_stack_opt(out_buf, pos, 210, expanded.as_bytes());
+    }
+    if let Some(secs) = reboot_secs {
+        push_stack_opt(out_buf, pos, 211, &secs.to_be_bytes());
+    }
 }
 
 static LAST_DHCP_LOG_MS: AtomicU64 = AtomicU64::new(0);
@@ -1072,6 +1135,9 @@ pub fn process_dhcp_wire(
             _ => (snap.server_ip, snap.server_ip_str.as_str()),
         };
         let (bootfile, siaddr, vendor_override) = resolve_pxe_target_fast(&snap, &req, identity);
+        if bootfile.is_empty() {
+            return None;
+        }
         let mut pos = write_stack_header(
             out_buf,
             &req,
@@ -1093,6 +1159,7 @@ pub fn process_dhcp_wire(
         if vendor_override == Some(b"PXEClient") {
             push_stack_opt(out_buf, &mut pos, 43, &[6, 1, 8, 255]);
         }
+        push_pxelinux_options(out_buf, &mut pos, &snap, identity);
 
         let reply_len = finish_stack_packet(out_buf, pos);
         let target = if from_proxy_port {
@@ -1159,6 +1226,7 @@ pub fn process_dhcp_wire(
                 if !req.client_uuid.is_empty() {
                     push_stack_opt(out_buf, &mut pos, 97, req.client_uuid);
                 }
+                push_pxelinux_options(out_buf, &mut pos, &snap, snap.server_ip);
             }
 
             let reply_len = finish_stack_packet(out_buf, pos);
@@ -1280,6 +1348,7 @@ pub fn process_dhcp_wire(
                 if !req.client_uuid.is_empty() {
                     push_stack_opt(out_buf, &mut pos, 97, req.client_uuid);
                 }
+                push_pxelinux_options(out_buf, &mut pos, &snap, snap.server_ip);
             }
 
             let reply_len = finish_stack_packet(out_buf, pos);

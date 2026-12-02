@@ -51,7 +51,7 @@ Sysadmins, homelab builders, and bare-metal engineers normally have to stitch to
 | **Windowed TFTP** | RFC 1350 + RFC 2347/2348/2349 + **RFC 7440** | `blksize` up to 65464, `tsize`, **windowed pipelining up to 64x** (10x–40x faster PXE), >32 MB block rollover, virtual `bootloaders/` resolution |
 | **DNS Server** | RFC 1035 UDP + TCP | Local authoritative zones (`A`, `AAAA`, `CNAME` chains, `MX`, `TXT`, `PTR`, `NS`, `SRV`, wildcards), **automatic DHCP lease A/PTR DNS**, lock-free `DashMap` TTL cache, domain blocklist sinkhole, live UI tester |
 | **Zero-Alloc DHCPv4 & ProxyDHCP** | RFC 2131 + RFC 4578 PXE + UEFI HTTP Boot | **`5.23M offers/sec`** zero-alloc core, **`78.9 µs` live UDP p50 RTT**, `O(1)` allocator for 65k+ leases, **ProxyDHCP mode** (safe alongside your router), BIOS/UEFI x64/ARM64/iPXE/UEFI HTTP Boot auto-routing |
-| **Universal Linux & Windows NetBoot** | iPXE + `wimboot` + **Pure-Rust ISO9660/Joliet & UDF** | Boots **Linux** (Ubuntu, Debian, Fedora, Arch, Alpine) & **Windows 10/11/Server/WinPE** over multi-gigabit HTTP with **in-memory `winpeshl.ini`, `startnet.cmd`, and `autounattend.xml` injection** (no offline WIM editing!), 1-click bootloader downloader, MAC auto-boot pinning |
+| **Universal Linux & Windows NetBoot** | iPXE + `wimboot` + **Classic TFTP / PXELINUX** + **Pure-Rust ISO9660/Joliet & UDF** | Boots **Linux** (Ubuntu, Debian, Fedora, Arch, Alpine) & **Windows 10/11/Server/WinPE** over multi-gigabit HTTP with **in-memory `winpeshl.ini`, `startnet.cmd`, and `autounattend.xml` injection** (no offline WIM editing!), **1-click Classic TFTP / Custom PXE mode** (`lpxelinux.0`, `pxelinux.0`, `syslinux.efi`, `grubx64.efi`, RFC 5071 Options 208–211 & built-in `pxelinux.cfg` editor), hybrid TFTP chainloading, 1-click bootloader downloader, MAC auto-boot pinning |
 | **Embedded 60 FPS Web UI** | React 19 + TypeScript + Tailwind + WebSockets (`rust-embed`) | Auto-opens on `:6363`, 1Hz live TX/RX bandwidth charts, independent Start/Stop/Restart service matrix, drag-and-drop File Explorer, **DOM-virtualized scrollbars for 10,000+ clients/records** |
 
 ---
@@ -130,6 +130,13 @@ Long operations run as **background jobs** with byte-accurate progress, smoothed
 > **Hosts with several network adapters (VMware VMnets, Hyper-V/WSL switches, Docker):** on Windows, NetBork's DHCP/ProxyDHCP listens on each adapter separately, replies out of the adapter the client is on, and hands out *that adapter's* address as the boot server, so VMs on host-only, NAT or bridged virtual networks are served correctly. iPXE scripts use the address each client connected to unless you pin `netboot.http_base_url`. Two things to know: **ProxyDHCP only adds the boot file** — the network still needs a normal DHCP server to hand out IP addresses (your router, VMware's vmnet DHCP, or switch NetBork to **Full DHCP** with a pool on that network, in which case it serves only the adapter the pool belongs to); and on Linux/macOS NetBork still uses one socket for all adapters, so set the DHCP `bind_ip` if you need to pin it.
 
 > Validated end-to-end in QEMU: Ubuntu 24.04.3 live server reaches its installer and Windows 10 1909 boots WinPE via `wimboot`, under both legacy BIOS (iPXE) and UEFI (`ipxe.efi`).
+
+### Classic TFTP / Custom PXE (`lpxelinux.0`, `pxelinux.0`, `syslinux.efi`, `grubx64.efi`)
+
+Prefer traditional Linux PXE booting straight from your TFTP directory (`pxelinux.cfg/default`, `vmlinuz`, `initrd`, `ldlinux.c32`)? NetBork supports it in two ways:
+
+- **1-Click Classic TFTP / Custom PXE Mode:** Toggle **Classic TFTP / Custom PXE** at the top of **NetBoot Studio** to advertise per-architecture bootfiles (`lpxelinux.0`, `pxelinux.0`, `syslinux.efi`, `grubx64.efi`, etc.) directly over DHCP/ProxyDHCP → TFTP. Unlike iPXE Studio mode, it never hijacks iPXE-native VM ROMs (QEMU, KVM, Proxmox, VirtualBox) into `/netboot/boot.ipxe`. Includes live file readiness checks (`bootfile`, `ldlinux.c32`, UDP port `69`), optional **RFC 5071 DHCP Options 208–211** (`pxelinux.configfile`, `pxelinux.pathprefix` with `${http_base}` / `${server_ip}` expansion, `pxelinux.reboottime`), a drag-and-drop TFTP root uploader, and a **built-in `pxelinux.cfg` editor** (`default` + per-MAC `01-aa-bb-cc-dd-ee-ff`).
+- **Hybrid `TFTP / PXELINUX Chainload` Profile:** Stay in **iPXE NetBoot Studio** and click **+ PXELINUX** to add a menu entry (or MAC-pinned auto-boot profile) that chainloads `lpxelinux.0` (BIOS) or `syslinux.efi` / `grubx64.efi` (UEFI) right alongside your Windows Unattended and Linux ISO profiles.
 
 ---
 

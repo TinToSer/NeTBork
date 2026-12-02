@@ -182,11 +182,14 @@ export interface DhcpLease {
   last_seen: string;
 }
 
+export type NetBootMode = 'ipxe_studio' | 'classic_tftp';
+
 export type NetBootOsType =
   | 'linux_kernel'
   | 'linux_live_iso'
   | 'windows_wimboot'
   | 'windows_pe_setup'
+  | 'tftp_chainload'
   | 'custom_ipxe'
   | 'san_boot'
   | 'local_disk';
@@ -210,6 +213,11 @@ export interface NetBootEntry {
   inject_winpe_script: boolean;
   custom_script: string;
   san_url: string;
+  /** Classic TFTP / PXELINUX chainload fields */
+  tftp_bootfile: string;
+  tftp_uefi_bootfile: string;
+  pxelinux_configfile: string;
+  pxelinux_pathprefix: string;
   /** UNC path of an SMB share holding the extracted Windows ISO (tried before WebDAV). */
   smb_share: string;
   smb_user: string;
@@ -296,6 +304,7 @@ export interface MacBootBinding {
 
 export interface NetBootConfig {
   enabled: boolean;
+  mode: NetBootMode;
   menu_title: string;
   menu_timeout_ms: number;
   default_entry_id: string | null;
@@ -305,8 +314,35 @@ export interface NetBootConfig {
   uefi_ia32_bootfile: string;
   uefi_arm64_bootfile: string;
   uefi_http_boot_enabled: boolean;
+  classic_bios_bootfile: string;
+  classic_uefi_x64_bootfile: string;
+  classic_uefi_ia32_bootfile: string;
+  classic_uefi_arm64_bootfile: string;
+  classic_pxelinux_configfile: string;
+  classic_pxelinux_pathprefix: string;
+  classic_pxelinux_reboottime: number | null;
   entries: NetBootEntry[];
   mac_bindings: MacBootBinding[];
+}
+
+export interface ClassicTftpBootfileStatus {
+  filename: string;
+  found: boolean;
+  location: string | null;
+}
+
+export interface ClassicTftpStatus {
+  tftp_root: string;
+  tftp_port: number;
+  tftp_port_standard: boolean;
+  bios: ClassicTftpBootfileStatus;
+  uefi_x64: ClassicTftpBootfileStatus;
+  uefi_ia32: ClassicTftpBootfileStatus;
+  uefi_arm64: ClassicTftpBootfileStatus;
+  ldlinux_c32_found: boolean;
+  pxelinux_cfg_default_exists: boolean;
+  pxelinux_cfg_files: string[];
+  tftp_entries: string[];
 }
 
 export interface BootloaderAssetInfo {

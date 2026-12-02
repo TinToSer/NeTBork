@@ -26,15 +26,18 @@ import {
 import { apiFetch, formatBytes } from '../api/client';
 import type {
   BootloaderAssetInfo,
+  ClassicTftpStatus,
   IsoInspectionResult,
   JobSnapshot,
   NetBootConfig,
   NetBootEntry,
+  NetBootMode,
   NetBootOsType,
   OverviewResponse,
   UnattendForm,
   WindowsInfo,
 } from '../types';
+import ClassicTftpPanel from '../components/ClassicTftpPanel';
 import UnattendWizard from '../components/UnattendWizard';
 import { useTasks } from '../tasks';
 import {
@@ -104,6 +107,10 @@ const EMPTY_ENTRY: NetBootEntry = {
   inject_winpe_script: true,
   custom_script: '',
   san_url: '',
+  tftp_bootfile: 'lpxelinux.0',
+  tftp_uefi_bootfile: '',
+  pxelinux_configfile: '',
+  pxelinux_pathprefix: '',
   smb_share: '',
   smb_user: '',
   smb_password: '',
@@ -117,13 +124,15 @@ const OS_TYPE_LABELS: Record<NetBootOsType, string> = {
   linux_live_iso: 'Linux Live ISO',
   windows_pe_setup: 'Windows Setup',
   windows_wimboot: 'WinPE WIM',
+  tftp_chainload: 'TFTP / PXELINUX',
   san_boot: 'SAN / iSCSI',
   custom_ipxe: 'Custom iPXE',
   local_disk: 'Local Disk',
 };
 
-const NetBootPage = memo(function NetBootPage({ onRefresh, notify }: Props) {
+const NetBootPage = memo(function NetBootPage({ overview, onRefresh, notify }: Props) {
   const [cfg, setCfg] = useState<NetBootConfig | null>(null);
+  const [classicTftp, setClassicTftp] = useState<ClassicTftpStatus | null>(null);
   const [httpBase, setHttpBase] = useState('');
   const [bootloaders, setBootloaders] = useState<BootloaderAssetInfo[]>([]);
   const [bootloadersOpen, setBootloadersOpen] = useState<boolean | null>(null);
@@ -169,8 +178,10 @@ const NetBootPage = memo(function NetBootPage({ onRefresh, notify }: Props) {
         bootloaders: BootloaderAssetInfo[];
         isos: Array<{ path: string; name: string; size: number }>;
         menu_preview: string;
+        classic_tftp?: ClassicTftpStatus;
       }>('/api/netboot');
       setCfg(data.config);
+      setClassicTftp(data.classic_tftp ?? null);
       setHttpBase(data.http_base_url);
       setBootloaders(data.bootloaders);
       setIsos(data.isos);
@@ -416,7 +427,30 @@ const NetBootPage = memo(function NetBootPage({ onRefresh, notify }: Props) {
     await saveGlobalNetBoot(updated);
   };
 
-  const applyPreset = (kind: 'ubuntu' | 'windows_pe') => {
+  const switchMode = async (mode: NetBootMode) => {
+    if (!cfg || cfg.mode === mode) return;
+    const next: NetBootConfig = { ...cfg, mode };
+    setCfg(next);
+    try {
+      await apiFetch('/api/netboot/config', {
+        method: 'PUT',
+        body: JSON.stringify(next),
+      });
+      notify(
+        'ok',
+        mode === 'classic_tftp'
+          ? 'Switched to Classic TFTP / Custom PXE mode'
+          : 'Switched to iPXE NetBoot Studio mode'
+      );
+      load();
+      onRefresh();
+    } catch (e) {
+      notify('err', (e as Error).message);
+      load();
+    }
+  };
+
+  const applyPreset = (kind: 'ubuntu' | 'windows_pe' | 'pxelinux') => {
     if (kind === 'ubuntu') {
       openEditor({
         ...EMPTY_ENTRY,
@@ -427,6 +461,17 @@ const NetBootPage = memo(function NetBootPage({ onRefresh, notify }: Props) {
         initrd_path: 'netboot/images/ubuntu/casper/initrd',
         iso_path: 'isos/ubuntu-24.04-live-server-amd64.iso',
         kernel_args: 'ip=dhcp boot=casper cloud-config-url=/dev/null url=${iso_url} ---',
+      });
+    } else if (kind === 'pxelinux') {
+      openEditor({
+        ...EMPTY_ENTRY,
+        name: 'Custom PXELINUX / TFTP Menu',
+        description: 'Chainloads lpxelinux.0 (BIOS) or syslinux.efi (UEFI) from NetBork TFTP root',
+        os_type: 'tftp_chainload',
+        tftp_bootfile: 'lpxelinux.0',
+        tftp_uefi_bootfile: 'syslinux.efi',
+        pxelinux_configfile: '',
+        pxelinux_pathprefix: '',
       });
     } else {
       openEditor({
@@ -452,8 +497,90 @@ const NetBootPage = memo(function NetBootPage({ onRefresh, notify }: Props) {
     .every((b) => b.installed);
   const showBootloaders = bootloadersOpen ?? !coreReady;
 
+  const mode: NetBootMode = cfg.mode ?? 'ipxe_studio';
+
   return (
     <div className="space-y-5">
+      {/* Boot Engine Mode Switcher: iPXE Studio vs Classic TFTP / Custom PXE */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+        <button
+          type="button"
+          onClick={() => switchMode('ipxe_studio')}
+          className={`text-left p-4 rounded-2xl border transition cursor-pointer ${
+            mode === 'ipxe_studio'
+              ? 'bg-cyan-500/10 border-cyan-500/50'
+              : 'bg-[#0c1322] border-slate-800/80 hover:border-slate-700'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 mb-1">
+            <span className="font-semibold text-sm text-white flex items-center gap-2">
+              <Cpu className="w-4 h-4 text-cyan-400" />
+              iPXE NetBoot Studio
+            </span>
+            <span
+              className={`text-[10px] font-mono px-2 py-0.5 rounded-full ${
+                mode === 'ipxe_studio'
+                  ? 'bg-cyan-500/20 text-cyan-300'
+                  : 'bg-slate-800 text-slate-400'
+              }`}
+            >
+              {mode === 'ipxe_studio' ? 'Active' : 'All-in-One HTTP'}
+            </span>
+          </div>
+          <p className="text-xs text-slate-400">
+            Ready-made dynamic iPXE menu, ISO Auto-Importer, Windows Unattended Setup, MAC Pinning,
+            plus optional TFTP/PXELINUX chainload menu items.
+          </p>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => switchMode('classic_tftp')}
+          className={`text-left p-4 rounded-2xl border transition cursor-pointer ${
+            mode === 'classic_tftp'
+              ? 'bg-amber-500/10 border-amber-500/50'
+              : 'bg-[#0c1322] border-slate-800/80 hover:border-slate-700'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 mb-1">
+            <span className="font-semibold text-sm text-white flex items-center gap-2">
+              <Terminal className="w-4 h-4 text-amber-400" />
+              Classic TFTP / Custom PXE
+            </span>
+            <span
+              className={`text-[10px] font-mono px-2 py-0.5 rounded-full ${
+                mode === 'classic_tftp'
+                  ? 'bg-amber-500/20 text-amber-300'
+                  : 'bg-slate-800 text-slate-400'
+              }`}
+            >
+              {mode === 'classic_tftp' ? 'Active' : 'pxelinux / lpxelinux / GRUB'}
+            </span>
+          </div>
+          <p className="text-xs text-slate-400">
+            Advertise <code className="font-mono text-slate-300">lpxelinux.0</code>,{' '}
+            <code className="font-mono text-slate-300">pxelinux.0</code>,{' '}
+            <code className="font-mono text-slate-300">syslinux.efi</code> or{' '}
+            <code className="font-mono text-slate-300">grubx64.efi</code> directly via DHCP → TFTP
+            with built-in <code className="font-mono text-slate-300">pxelinux.cfg</code> editor.
+          </p>
+        </button>
+      </div>
+
+      {mode === 'classic_tftp' ? (
+        <ClassicTftpPanel
+          cfg={cfg}
+          setCfg={setCfg}
+          status={classicTftp}
+          httpBase={httpBase}
+          overview={overview}
+          onSaveConfig={saveGlobalNetBoot}
+          onReload={load}
+          onRefreshOverview={onRefresh}
+          notify={notify}
+        />
+      ) : (
+      <>
       {/* Compact Collapsible Bootloader Readiness Bar */}
       <div className="bg-[#0c1322] border border-slate-800/80 rounded-2xl overflow-hidden">
         <div className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
@@ -749,6 +876,12 @@ const NetBootPage = memo(function NetBootPage({ onRefresh, notify }: Props) {
                 + Windows
               </button>
               <button
+                onClick={() => applyPreset('pxelinux')}
+                className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-amber-200 cursor-pointer"
+              >
+                + PXELINUX
+              </button>
+              <button
                 onClick={() => openEditor({ ...EMPTY_ENTRY })}
                 className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 text-slate-950 cursor-pointer"
               >
@@ -766,7 +899,10 @@ const NetBootPage = memo(function NetBootPage({ onRefresh, notify }: Props) {
               cfg.entries.map((e) => {
                 const isWin =
                   e.os_type === 'windows_wimboot' || e.os_type === 'windows_pe_setup';
-                const isLin = e.os_type === 'linux_kernel' || e.os_type === 'linux_live_iso';
+                const isLin =
+                  e.os_type === 'linux_kernel' ||
+                  e.os_type === 'linux_live_iso' ||
+                  e.os_type === 'tftp_chainload';
                 const hasRawXml = e.autounattend_xml?.trim() !== '';
                 const hasForm = !hasRawXml && e.unattend?.enabled;
                 const autoDisk = hasForm && e.unattend?.partition_mode === 'wipe_disk';
@@ -1011,6 +1147,22 @@ const NetBootPage = memo(function NetBootPage({ onRefresh, notify }: Props) {
                   className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-3 py-2 font-mono text-white"
                 />
               </label>
+              <label className="space-y-1">
+                <span className="text-slate-400">UEFI IA32 Bootfile (Arch 6)</span>
+                <input
+                  value={cfg.uefi_ia32_bootfile}
+                  onChange={(e) => setCfg({ ...cfg, uefi_ia32_bootfile: e.target.value })}
+                  className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-3 py-2 font-mono text-white"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-slate-400">UEFI ARM64 Bootfile (Arch 11)</span>
+                <input
+                  value={cfg.uefi_arm64_bootfile}
+                  onChange={(e) => setCfg({ ...cfg, uefi_arm64_bootfile: e.target.value })}
+                  className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-3 py-2 font-mono text-white"
+                />
+              </label>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-3">
               <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
@@ -1032,6 +1184,8 @@ const NetBootPage = memo(function NetBootPage({ onRefresh, notify }: Props) {
           </div>
         )}
       </div>
+      </>
+      )}
 
       {/* Spacious Profile Editor Modal */}
       {editing && (
@@ -1088,6 +1242,9 @@ const NetBootPage = memo(function NetBootPage({ onRefresh, notify }: Props) {
                       Windows 10/11/Server Setup (wimboot + WinPE)
                     </option>
                     <option value="windows_wimboot">Windows PE / WIM Direct (wimboot)</option>
+                    <option value="tftp_chainload">
+                      TFTP / PXELINUX Chainload (lpxelinux.0 / pxelinux.0 / GRUB)
+                    </option>
                     <option value="san_boot">SAN / iSCSI / HTTP ISO Boot</option>
                     <option value="custom_ipxe">Custom iPXE Script</option>
                     <option value="local_disk">Exit to Local Disk</option>
@@ -1387,6 +1544,67 @@ const NetBootPage = memo(function NetBootPage({ onRefresh, notify }: Props) {
                       className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-2.5 py-2 text-white"
                     />
                   </label>
+                </div>
+              )}
+
+              {editing.os_type === 'tftp_chainload' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 font-mono p-4 rounded-xl bg-[#090f1d] border border-slate-800">
+                  <label className="space-y-1">
+                    <span className="font-sans text-[11px] font-medium text-slate-300">
+                      BIOS TFTP Bootfile (from TFTP Root)
+                    </span>
+                    <input
+                      value={editing.tftp_bootfile ?? ''}
+                      onChange={(e) => setEditing({ ...editing, tftp_bootfile: e.target.value })}
+                      placeholder="lpxelinux.0"
+                      className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-2.5 py-2 text-white"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="font-sans text-[11px] font-medium text-slate-300">
+                      UEFI TFTP Bootfile (optional — auto-selected on EFI)
+                    </span>
+                    <input
+                      value={editing.tftp_uefi_bootfile ?? ''}
+                      onChange={(e) =>
+                        setEditing({ ...editing, tftp_uefi_bootfile: e.target.value })
+                      }
+                      placeholder="syslinux.efi or grubx64.efi"
+                      className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-2.5 py-2 text-white"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="font-sans text-[11px] text-slate-400">
+                      PXELINUX Config File (Opt 209, optional)
+                    </span>
+                    <input
+                      value={editing.pxelinux_configfile ?? ''}
+                      onChange={(e) =>
+                        setEditing({ ...editing, pxelinux_configfile: e.target.value })
+                      }
+                      placeholder="pxelinux.cfg/default"
+                      className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-2.5 py-2 text-white"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="font-sans text-[11px] text-slate-400">
+                      PXELINUX Path Prefix (Opt 210, optional)
+                    </span>
+                    <input
+                      value={editing.pxelinux_pathprefix ?? ''}
+                      onChange={(e) =>
+                        setEditing({ ...editing, pxelinux_pathprefix: e.target.value })
+                      }
+                      placeholder="${http_base}/pxe/"
+                      className="w-full bg-[#070b14] border border-slate-700 rounded-lg px-2.5 py-2 text-white"
+                    />
+                  </label>
+                  <p className="sm:col-span-2 font-sans text-[11px] text-slate-400">
+                    Chains directly into your TFTP bootfile (<code className="font-mono">lpxelinux.0</code> /{' '}
+                    <code className="font-mono">pxelinux.0</code>) while keeping the rest of NetBoot Studio available.
+                    PXELINUX then automatically fetches <code className="font-mono">pxelinux.cfg/*</code>,{' '}
+                    <code className="font-mono">vmlinuz</code>, and <code className="font-mono">initrd</code> from your TFTP root.
+                  </p>
                 </div>
               )}
 

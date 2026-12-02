@@ -1947,3 +1947,264 @@ mod unattend_form {
         let _ = std::fs::remove_dir_all(base);
     }
 }
+
+#[tokio::test]
+async fn test_classic_tftp_pxelinux_mode_rfc5071_and_chainload() {
+    use netbork::config::{NetBootEntry, NetBootMode, NetBootOsType, UnattendForm};
+    use netbork::protocols::netboot::inspect_classic_tftp;
+
+    let (base, state) = make_test_state("classic-tftp");
+    let http_port = state.config.read().await.http_files.port;
+    let tftp_port = state.config.read().await.tftp.port;
+    let tftp_root = PathBuf::from(&state.config.read().await.tftp.root_dir);
+
+    {
+        let mut cfg = state.config.write().await;
+        cfg.dhcp.server_ip = "192.168.55.10".into();
+        cfg.dhcp.pool_start = "192.168.55.100".into();
+        cfg.dhcp.pool_end = "192.168.55.150".into();
+        cfg.dhcp.pxe_enabled = true;
+        cfg.netboot.mode = NetBootMode::ClassicTftp;
+        cfg.netboot.classic_bios_bootfile = "lpxelinux.0".into();
+        cfg.netboot.classic_uefi_x64_bootfile = "syslinux.efi".into();
+        cfg.netboot.classic_uefi_ia32_bootfile = String::new();
+        cfg.netboot.classic_uefi_arm64_bootfile = "grubaa64.efi".into();
+    }
+    state.refresh_dhcp_snapshot().await;
+
+    let mac = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02];
+
+    // 1. Standard BIOS PXE client -> lpxelinux.0 (no RFC 5071 options when unconfigured)
+    let bios_disc = build_client_dhcp(
+        DHCP_DISCOVER,
+        mac,
+        vec![(60, b"PXEClient:Arch:00000".to_vec()), (93, vec![0x00, 0x00])],
+    );
+    let bios_reply = DhcpPacket::parse(
+        &process_dhcp_packet(state.clone(), &bios_disc, true, false)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(bios_reply.options.get(&67).unwrap()),
+        "lpxelinux.0"
+    );
+    assert!(!bios_reply.options.contains_key(&208));
+    assert!(!bios_reply.options.contains_key(&209));
+    assert!(!bios_reply.options.contains_key(&210));
+
+    // 2. iPXE-native VM ROM (QEMU / VirtualBox sending Option 77="iPXE" + Option 175)
+    // MUST still receive lpxelinux.0 in ClassicTftp mode instead of /netboot/boot.ipxe!
+    let qemu_ipxe_disc = build_client_dhcp(
+        DHCP_DISCOVER,
+        mac,
+        vec![
+            (60, b"PXEClient:Arch:00000".to_vec()),
+            (77, b"iPXE".to_vec()),
+            (175, vec![0x01, 0x01, 0x01]),
+            (93, vec![0x00, 0x00]),
+        ],
+    );
+    let qemu_reply = DhcpPacket::parse(
+        &process_dhcp_packet(state.clone(), &qemu_ipxe_disc, true, false)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(qemu_reply.options.get(&67).unwrap()),
+        "lpxelinux.0"
+    );
+
+    // 3. UEFI x64 & ARM64 arch routing + empty IA32 arch omitted cleanly in ProxyDHCP
+    let uefi_x64 = build_client_dhcp(
+        DHCP_DISCOVER,
+        mac,
+        vec![(60, b"PXEClient:Arch:00007".to_vec()), (93, vec![0x00, 0x07])],
+    );
+    let uefi_x64_reply = DhcpPacket::parse(
+        &process_dhcp_packet(state.clone(), &uefi_x64, true, false)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(uefi_x64_reply.options.get(&67).unwrap()),
+        "syslinux.efi"
+    );
+
+    let uefi_arm64 = build_client_dhcp(
+        DHCP_DISCOVER,
+        mac,
+        vec![(60, b"PXEClient:Arch:00011".to_vec()), (93, vec![0x00, 0x0B])],
+    );
+    let uefi_arm64_reply = DhcpPacket::parse(
+        &process_dhcp_packet(state.clone(), &uefi_arm64, true, false)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(uefi_arm64_reply.options.get(&67).unwrap()),
+        "grubaa64.efi"
+    );
+
+    let uefi_ia32 = build_client_dhcp(
+        DHCP_DISCOVER,
+        mac,
+        vec![(60, b"PXEClient:Arch:00006".to_vec()), (93, vec![0x00, 0x06])],
+    );
+    assert!(process_dhcp_packet(state.clone(), &uefi_ia32, true, false)
+        .await
+        .is_none());
+
+    // 4. RFC 5071 options (208 magic, 209 configfile, 210 pathprefix expansion, 211 reboottime)
+    {
+        let mut cfg = state.config.write().await;
+        cfg.netboot.classic_pxelinux_configfile = "pxelinux.cfg/custom".into();
+        cfg.netboot.classic_pxelinux_pathprefix = "${http_base}/pxe/".into();
+        cfg.netboot.classic_pxelinux_reboottime = Some(30);
+    }
+    state.refresh_dhcp_snapshot().await;
+
+    let rfc_reply = DhcpPacket::parse(
+        &process_dhcp_packet(state.clone(), &bios_disc, false, false)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rfc_reply.options.get(&208).unwrap(), &vec![0xF1, 0x00, 0x74, 0x7E]);
+    assert_eq!(
+        String::from_utf8_lossy(rfc_reply.options.get(&209).unwrap()),
+        "pxelinux.cfg/custom"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(rfc_reply.options.get(&210).unwrap()),
+        format!("http://192.168.55.10:{}/pxe/", http_port)
+    );
+    assert_eq!(rfc_reply.options.get(&211).unwrap(), &30u32.to_be_bytes());
+
+    // 5. Real TFTP fetch of nested PXELINUX tree + pxelinux.cfg Web API CRUD + traversal check
+    std::fs::write(tftp_root.join("lpxelinux.0"), b"LPXELINUX_BINARY").unwrap();
+    std::fs::write(tftp_root.join("ldlinux.c32"), b"LDLINUX_C32").unwrap();
+    std::fs::create_dir_all(tftp_root.join("linux")).unwrap();
+    std::fs::write(tftp_root.join("linux").join("vmlinuz"), b"LINUX_KERNEL_BYTES").unwrap();
+
+    let ui_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ui = format!("http://{}", ui_listener.local_addr().unwrap());
+    let router = netbork::web::build_web_router(state.clone());
+    let ui_srv = tokio::spawn(async move { axum::serve(ui_listener, router).await.unwrap() });
+
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let st = state.clone();
+    let tftp_srv = tokio::spawn(async move { run_tftp_server(st, sd_rx).await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    let client = reqwest::Client::new();
+    // Save pxelinux.cfg/default via API
+    let save_resp = client
+        .put(format!("{}/api/netboot/tftp/pxelinux-cfg", ui))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "file": "default",
+                "content": "DEFAULT linux\nLABEL linux\n  KERNEL linux/vmlinuz\n"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_resp.status(), 200);
+
+    // Path traversal rejected
+    let bad_resp = client
+        .put(format!("{}/api/netboot/tftp/pxelinux-cfg", ui))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "file": "../evil",
+                "content": "nope"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), 400);
+
+    // Fetch pxelinux.cfg/default and linux/vmlinuz over live TFTP
+    let tftp_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let tftp_addr: SocketAddr = format!("127.0.0.1:{}", tftp_port).parse().unwrap();
+    for (req_path, expected) in [
+        ("lpxelinux.0", b"LPXELINUX_BINARY".as_slice()),
+        ("pxelinux.cfg/default", b"DEFAULT linux\nLABEL linux\n  KERNEL linux/vmlinuz\n".as_slice()),
+        ("linux/vmlinuz", b"LINUX_KERNEL_BYTES".as_slice()),
+    ] {
+        let mut rrq = Vec::new();
+        rrq.extend_from_slice(&1u16.to_be_bytes());
+        rrq.extend_from_slice(req_path.as_bytes());
+        rrq.extend_from_slice(b"\0octet\0");
+        tftp_client.send_to(&rrq, tftp_addr).await.unwrap();
+        let mut buf = vec![0u8; 1024];
+        let (n, tid) = tftp_client.recv_from(&mut buf).await.unwrap();
+        assert_eq!(u16::from_be_bytes([buf[0], buf[1]]), 3); // DATA
+        assert_eq!(&buf[4..n], expected);
+        tftp_client.send_to(&[0, 4, 0, 1], tid).await.unwrap();
+    }
+
+    // Inspector reports everything ready
+    let cfg_snap = state.config.read().await.clone();
+    let status = inspect_classic_tftp(&cfg_snap);
+    assert!(status.bios.found);
+    assert_eq!(status.bios.location.as_deref(), Some("tftp"));
+    assert!(status.ldlinux_c32_found);
+    assert!(status.pxelinux_cfg_default_exists);
+    assert!(status.pxelinux_cfg_files.contains(&"default".to_string()));
+
+    // 6. Hybrid NetBootOsType::TftpChainload script generation
+    {
+        let mut cfg = state.config.write().await;
+        cfg.netboot.entries.push(NetBootEntry {
+            id: "custom-pxelinux".into(),
+            name: "Custom PXELINUX".into(),
+            description: "Hybrid chainload".into(),
+            os_type: NetBootOsType::TftpChainload,
+            enabled: true,
+            kernel_path: String::new(),
+            initrd_path: String::new(),
+            kernel_args: String::new(),
+            iso_path: String::new(),
+            wimboot_path: String::new(),
+            bcd_path: String::new(),
+            boot_sdi_path: String::new(),
+            boot_wim_path: String::new(),
+            install_share_path: String::new(),
+            autounattend_xml: String::new(),
+            inject_winpe_script: false,
+            custom_script: String::new(),
+            san_url: String::new(),
+            tftp_bootfile: "lpxelinux.0".into(),
+            tftp_uefi_bootfile: "syslinux.efi".into(),
+            pxelinux_configfile: "pxelinux.cfg/default".into(),
+            pxelinux_pathprefix: "${http_base}/pxe/".into(),
+            smb_share: String::new(),
+            smb_user: String::new(),
+            smb_password: String::new(),
+            unattend: UnattendForm::default(),
+        });
+    }
+    let cfg_after = state.config.read().await.clone();
+    let script = generate_entry_script(&cfg_after, "custom-pxelinux").unwrap();
+    assert!(script.contains("set 208:hex f1:00:74:7e"));
+    assert!(script.contains("set 209:string pxelinux.cfg/default"));
+    assert!(script.contains("iseq ${platform} efi && goto chain_uefi ||"));
+    assert!(script.contains("chain tftp://${next-server}/lpxelinux.0"));
+    assert!(script.contains("chain tftp://${next-server}/syslinux.efi"));
+
+    let _ = sd_tx.send(true);
+    ui_srv.abort();
+    let _ = tftp_srv.await;
+    let _ = std::fs::remove_dir_all(base);
+}

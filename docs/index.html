@@ -51,6 +51,7 @@
         <a class="toc-link" href="#file-servers">HTTP/S, WebDAV, FTP &amp; TFTP</a>
         <a class="toc-link" href="#dhcp">Ultrafast DHCPv4 &amp; ProxyDHCP</a>
         <a class="toc-link" href="#netboot">Linux &amp; Windows NetBoot</a>
+        <a class="toc-link" href="#classic-tftp">Classic TFTP / Custom PXE</a>
         <a class="toc-link" href="#dns">DNS Server &amp; Auto-DHCP DNS</a>
         <a class="toc-link" href="#webui">Embedded Web Dashboard</a>
       </div>
@@ -501,6 +502,12 @@ curl -X PROPFIND -H "Depth: 1" http://&lt;NETBORK-IP&gt;:8000/</code></pre>
                 <td><code>http://&lt;ip&gt;:8000/netboot/boot.ipxe?mac=&lt;mac&gt;&amp;arch=&lt;a&gt;</code></td>
                 <td><span class="pill pill-cyan">Multi-Gigabit HTTP</span></td>
               </tr>
+              <tr>
+                <td><strong>Classic TFTP / Custom PXE Mode</strong></td>
+                <td>Any PXE or iPXE-native ROM (incl. QEMU/VirtualBox)</td>
+                <td><code>lpxelinux.0</code> / <code>pxelinux.0</code> / <code>syslinux.efi</code> / <code>grubx64.efi</code> (+ optional RFC 5071 Opts 208–211)</td>
+                <td><span class="pill pill-amber">Direct TFTP (No iPXE Hijack)</span></td>
+              </tr>
             </tbody>
           </table>
         </div>
@@ -631,6 +638,94 @@ set base http://192.168.1.10:8000
 kernel ${base}/netboot/images/alpine/vmlinuz-lts initrd=initramfs-lts modules=loop,squashfs,sd-mod,usb-storage ip=dhcp quiet
 initrd ${base}/netboot/images/alpine/initramfs-lts
 boot</code></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- CLASSIC TFTP / CUSTOM PXE -->
+      <section id="classic-tftp">
+        <h2>Classic TFTP / Custom PXE (<code>pxelinux.0</code> / <code>lpxelinux.0</code> / GRUB2)</h2>
+        <p class="lead">Prefer traditional Linux PXE booting where DHCP advertises <code>lpxelinux.0</code>, <code>pxelinux.0</code>, <code>syslinux.efi</code>, or <code>grubx64.efi</code> and every follow-up asset (<code>ldlinux.c32</code>, <code>pxelinux.cfg/*</code>, <code>vmlinuz</code>, <code>initrd</code>) is fetched automatically from your TFTP directory? NetBork supports it natively in two ways.</p>
+
+        <div class="card-grid">
+          <div class="card">
+            <div class="card-title">1. Classic TFTP Mode <span class="pill pill-amber">1-Click Switch</span></div>
+            <p>Switch <strong>NetBoot Studio</strong> to <strong>Classic TFTP / Custom PXE</strong> at the top of the page. DHCP/ProxyDHCP advertises your configured per-arch bootfiles directly over TFTP and skips the iPXE redirect even on QEMU, KVM, Proxmox, and VirtualBox ROMs that send Option 175.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">2. Built-In <code>pxelinux.cfg</code> Editor <span class="pill pill-cyan">Live Reload</span></div>
+            <p>Edit <code>pxelinux.cfg/default</code> or per-MAC configs (<code>01-aa-bb-cc-dd-ee-ff</code>) right in the Web UI, drag-and-drop binaries into your TFTP root, check live readiness (<code>bootfile</code>, <code>ldlinux.c32</code>, UDP port <code>69</code>), and apply edits on the very next boot.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">3. Hybrid iPXE → PXELINUX <span class="pill pill-emerald">Best of Both</span></div>
+            <p>Stay in <strong>iPXE NetBoot Studio</strong> and click <strong>+ PXELINUX</strong> to add a <code>TFTP / PXELINUX Chainload</code> menu entry (or MAC-pin it). BIOS clients chainload <code>lpxelinux.0</code> and UEFI clients chainload <code>syslinux.efi</code>/<code>grubx64.efi</code> automatically while keeping Windows &amp; ISO profiles in the same menu.</p>
+          </div>
+        </div>
+
+        <div class="tabs">
+          <div class="tab-bar">
+            <button class="tab-btn active" data-tab="ct-tree">TFTP Directory Layout</button>
+            <button class="tab-btn" data-tab="ct-cfg">Starter pxelinux.cfg/default</button>
+            <button class="tab-btn" data-tab="ct-rfc">RFC 5071 DHCP Options</button>
+          </div>
+
+          <div class="tab-panel active" data-panel="ct-tree">
+            <div class="code-block">
+              <div class="code-header"><span>Recommended TFTP Root Layout (netbork-data/tftp or custom Settings → TFTP Root)</span><button class="copy-btn">Copy</button></div>
+              <pre><code>netbork-data/tftp/
+├── lpxelinux.0               # or pxelinux.0 (BIOS x86 bootfile)
+├── ldlinux.c32               # required for SYSLINUX 6.x
+├── menu.c32 / vesamenu.c32   # optional menu modules (+ libutil.c32, libcom32.c32)
+├── syslinux.efi              # optional UEFI x64 bootfile (or grubx64.efi)
+├── pxelinux.cfg/
+│   ├── default               # editable directly in NetBoot Studio
+│   └── 01-aa-bb-cc-dd-ee-ff  # optional per-MAC override
+└── linux/
+    ├── vmlinuz
+    └── initrd.img</code></pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="ct-cfg">
+            <div class="code-block">
+              <div class="code-header"><span>pxelinux.cfg/default (mixes TFTP &amp; fast NetBork HTTP with lpxelinux.0)</span><button class="copy-btn">Copy</button></div>
+              <pre><code>DEFAULT menu.c32
+PROMPT 0
+TIMEOUT 100
+ONTIMEOUT local
+
+MENU TITLE NetBork Custom PXELINUX Menu
+
+LABEL local
+  MENU LABEL Boot from Local Disk
+  LOCALBOOT 0
+
+LABEL linux-tftp
+  MENU LABEL Custom Linux (vmlinuz + initrd from TFTP root)
+  KERNEL linux/vmlinuz
+  APPEND initrd=linux/initrd.img ip=dhcp
+
+LABEL linux-http
+  MENU LABEL Custom Linux over HTTP (requires lpxelinux.0)
+  KERNEL http://192.168.1.10:8000/netboot/images/linux/vmlinuz
+  APPEND initrd=http://192.168.1.10:8000/netboot/images/linux/initrd.img ip=dhcp</code></pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="ct-rfc">
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>DHCP Option</th><th>RFC 5071 Name</th><th>NetBork Behavior</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td><code>Option 208</code></td><td><code>pxelinux.magic</code></td><td>Automatically emitted (<code>f1:00:74:7e</code>) whenever Option 209, 210, or 211 is configured</td></tr>
+                  <tr><td><code>Option 209</code></td><td><code>pxelinux.configfile</code></td><td>Optional explicit config path (e.g. <code>pxelinux.cfg/default</code>); leave empty for standard UUID/MAC/IP search</td></tr>
+                  <tr><td><code>Option 210</code></td><td><code>pxelinux.pathprefix</code></td><td>Optional TFTP or HTTP prefix (supports <code>${http_base}</code> &amp; <code>${server_ip}</code> auto-expansion per adapter)</td></tr>
+                  <tr><td><code>Option 211</code></td><td><code>pxelinux.reboottime</code></td><td>Optional reboot timeout in seconds (32-bit unsigned integer)</td></tr>
+                </tbody>
+              </table>
             </div>
           </div>
         </div>
@@ -773,7 +868,23 @@ dns_servers = ["192.168.1.10", "1.1.1.1"]
 domain_name = "lan"
 lease_time_secs = 86400
 pxe_enabled = true
-proxy_port = 4011</code></pre>
+proxy_port = 4011
+
+[netboot]
+enabled = true
+mode = "ipxe_studio"          # "ipxe_studio" or "classic_tftp" (custom pxelinux/lpxelinux/GRUB)
+bios_bootfile = "undionly.kpxe"
+uefi_x64_bootfile = "ipxe.efi"
+uefi_ia32_bootfile = "ipxe-ia32.efi"
+uefi_arm64_bootfile = "ipxe-arm64.efi"
+uefi_http_boot_enabled = true
+classic_bios_bootfile = "lpxelinux.0"
+classic_uefi_x64_bootfile = "syslinux.efi"
+classic_uefi_ia32_bootfile = ""
+classic_uefi_arm64_bootfile = ""
+classic_pxelinux_configfile = ""   # Optional DHCP Option 209
+classic_pxelinux_pathprefix = ""   # Optional DHCP Option 210 (supports ${http_base}, ${server_ip})
+# classic_pxelinux_reboottime = 30 # Optional DHCP Option 211 (seconds)</code></pre>
         </div>
       </section>
 
@@ -796,7 +907,8 @@ proxy_port = 4011</code></pre>
               <tr><td><code>GET /api/dns</code> · <code>POST /api/dns/lookup</code></td><td>Inspect DNS state/logs, manage local records, flush cache, or run live resolver tests</td></tr>
               <tr><td><code>GET /api/dhcp</code> · <code>GET /api/dhcp/leases?q=&amp;offset=&amp;limit=</code></td><td>Fetch DHCP config + fast server-side searchable/paginated leases for 10,000+ clients</td></tr>
               <tr><td><code>POST / DELETE /api/dhcp/reservations</code></td><td>Pin or remove static MAC-to-IP reservations</td></tr>
-              <tr><td><code>GET /api/netboot</code> · <code>POST /api/netboot/iso/inspect</code></td><td>List bootloaders/profiles/ISOs or inspect UDF &amp; ISO9660 images (directory scan only, milliseconds)</td></tr>
+              <tr><td><code>GET /api/netboot</code> · <code>POST /api/netboot/iso/inspect</code></td><td>List bootloaders/profiles/ISOs + live <code>classic_tftp</code> readiness status, or inspect UDF &amp; ISO9660 images</td></tr>
+              <tr><td><code>GET / PUT / DELETE /api/netboot/tftp/pxelinux-cfg</code></td><td>Read, save, or delete files inside <code>&lt;tftp_root&gt;/pxelinux.cfg/</code> (includes starter template &amp; path-traversal guard)</td></tr>
               <tr><td><code>GET /api/netboot/entries/{id}/windows-info</code></td><td>Read editions directly from <code>install.wim</code> header, detect ISO's own <code>autounattend.xml</code>, active answer source, and FTP staging readiness</td></tr>
               <tr><td><code>POST /api/netboot/unattend/preview</code></td><td>Render both UEFI/GPT and BIOS/MBR <code>autounattend.xml</code> answer files plus validation warnings without saving</td></tr>
               <tr><td><code>POST /api/netboot/iso/import</code> · <code>POST /api/netboot/bootloaders/{file}/download</code></td><td>Start a <strong>background job</strong> (ISO boot-file / full-tree extraction, official iPXE/wimboot download). Returns <code>{ job }</code> immediately; byte-level progress streams over the WebSocket</td></tr>
@@ -847,7 +959,7 @@ sudo firewall-cmd --reload</code></pre>
         </div>
 
         <div class="callout callout-warn">
-          <strong>Common PXE &amp; Windows NetBoot Checklist:</strong> (1) Verify TFTP is set to UDP port <code>69</code> and Running. (2) Ensure <code>undionly.kpxe</code> (BIOS), <code>ipxe.efi</code> (UEFI x64), and <code>wimboot</code> (Windows) show <em>Ready</em> in NetBoot Studio. (3) Confirm Secure Boot is disabled on target machines unless using a signed shim/bootloader. (4) For zero-config Windows FTP staging, ensure NetBork's <strong>FTP Server</strong> is running with anonymous login enabled and Windows Firewall allows inbound FTP/data traffic.
+          <strong>Common PXE &amp; Windows NetBoot Checklist:</strong> (1) Verify TFTP is set to UDP port <code>69</code> and Running. (2) In <em>iPXE Studio</em> mode, ensure <code>undionly.kpxe</code> (BIOS), <code>ipxe.efi</code> (UEFI x64), and <code>wimboot</code> (Windows) show <em>Ready</em>; in <em>Classic TFTP</em> mode, verify your bootfile (e.g. <code>lpxelinux.0</code> / <code>pxelinux.0</code>) plus <code>ldlinux.c32</code> (for SYSLINUX 6.x) and <code>pxelinux.cfg/default</code> show ready. (3) Confirm Secure Boot is disabled on target machines unless using a signed shim/bootloader. (4) For zero-config Windows FTP staging, ensure NetBork's <strong>FTP Server</strong> is running with anonymous login enabled and Windows Firewall allows inbound FTP/data traffic.
         </div>
       </section>
 

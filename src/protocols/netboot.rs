@@ -500,6 +500,40 @@ pub fn generate_entry_script_with_base(cfg: &AppConfig, entry_id: &str, base: &s
         NetBootOsType::SanBoot => {
             s.push_str(&format!("sanboot --no-describe {}\n", entry.san_url.trim()));
         }
+        NetBootOsType::TftpChainload => {
+            let bios_file = clean_http_rel(if entry.tftp_bootfile.trim().is_empty() {
+                "lpxelinux.0"
+            } else {
+                entry.tftp_bootfile.trim()
+            });
+            let uefi_file = clean_http_rel(entry.tftp_uefi_bootfile.trim());
+            let cfg_file = entry.pxelinux_configfile.trim();
+            let prefix_raw = entry.pxelinux_pathprefix.trim();
+            let prefix = prefix_raw
+                .replace("${base}", base)
+                .replace("${http_base}", base);
+
+            if !cfg_file.is_empty() || !prefix.is_empty() {
+                s.push_str("set 208:hex f1:00:74:7e\n");
+                if !cfg_file.is_empty() {
+                    s.push_str(&format!("set 209:string {}\n", cfg_file));
+                }
+                if !prefix.is_empty() {
+                    s.push_str(&format!("set 210:string {}\n", prefix));
+                }
+            }
+            if !uefi_file.is_empty() && uefi_file != bios_file {
+                s.push_str(&format!("iseq ${{platform}} efi && goto chain_uefi ||\n"));
+                s.push_str(&format!("set filename {}\n", bios_file));
+                s.push_str(&format!("chain tftp://${{next-server}}/{}\n", bios_file));
+                s.push_str(":chain_uefi\n");
+                s.push_str(&format!("set filename {}\n", uefi_file));
+                s.push_str(&format!("chain tftp://${{next-server}}/{}\n", uefi_file));
+            } else {
+                s.push_str(&format!("set filename {}\n", bios_file));
+                s.push_str(&format!("chain tftp://${{next-server}}/{}\n", bios_file));
+            }
+        }
         NetBootOsType::CustomIpxe => {
             let body = entry
                 .custom_script
@@ -759,6 +793,10 @@ pub fn import_iso_image(
             inject_winpe_script: true,
             custom_script: String::new(),
             san_url: String::new(),
+            tftp_bootfile: String::new(),
+            tftp_uefi_bootfile: String::new(),
+            pxelinux_configfile: String::new(),
+            pxelinux_pathprefix: String::new(),
             smb_share: String::new(),
             smb_user: String::new(),
             smb_password: String::new(),
@@ -810,6 +848,10 @@ pub fn import_iso_image(
             inject_winpe_script: false,
             custom_script: String::new(),
             san_url: format!("${{base}}/{}", iso_virtual_rel.trim_start_matches('/')),
+            tftp_bootfile: String::new(),
+            tftp_uefi_bootfile: String::new(),
+            pxelinux_configfile: String::new(),
+            pxelinux_pathprefix: String::new(),
             smb_share: String::new(),
             smb_user: String::new(),
             smb_password: String::new(),
@@ -824,4 +866,133 @@ pub fn import_iso_image(
         extracted_bytes,
         created_entry,
     })
+}
+
+/// Live readiness snapshot for Classic TFTP / Custom PXE (`pxelinux.0`, `lpxelinux.0`, GRUB, etc.).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClassicTftpBootfileStatus {
+    pub filename: String,
+    pub found: bool,
+    pub location: Option<String>, // "tftp" | "bootloaders" | "files"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClassicTftpStatus {
+    pub tftp_root: String,
+    pub tftp_port: u16,
+    pub tftp_port_standard: bool,
+    pub bios: ClassicTftpBootfileStatus,
+    pub uefi_x64: ClassicTftpBootfileStatus,
+    pub uefi_ia32: ClassicTftpBootfileStatus,
+    pub uefi_arm64: ClassicTftpBootfileStatus,
+    pub ldlinux_c32_found: bool,
+    pub pxelinux_cfg_default_exists: bool,
+    pub pxelinux_cfg_files: Vec<String>,
+    pub tftp_entries: Vec<String>,
+}
+
+fn check_bootfile(cfg: &AppConfig, filename: &str) -> ClassicTftpBootfileStatus {
+    let trimmed = filename.trim();
+    if trimmed.is_empty() {
+        return ClassicTftpBootfileStatus {
+            filename: String::new(),
+            found: false,
+            location: None,
+        };
+    }
+    let loc = crate::protocols::tftp::locate_tftp_file(cfg, trimmed).map(|(_, src)| src.to_string());
+    ClassicTftpBootfileStatus {
+        filename: trimmed.to_string(),
+        found: loc.is_some(),
+        location: loc,
+    }
+}
+
+/// Inspects the TFTP root and resolves each configured Classic PXE bootfile using the exact same
+/// lookup rules as the TFTP server.
+pub fn inspect_classic_tftp(cfg: &AppConfig) -> ClassicTftpStatus {
+    let tftp_root = Path::new(&cfg.tftp.root_dir);
+    let bios = check_bootfile(cfg, &cfg.netboot.classic_bios_bootfile);
+    let uefi_x64 = check_bootfile(cfg, &cfg.netboot.classic_uefi_x64_bootfile);
+    let uefi_ia32 = check_bootfile(cfg, &cfg.netboot.classic_uefi_ia32_bootfile);
+    let uefi_arm64 = check_bootfile(cfg, &cfg.netboot.classic_uefi_arm64_bootfile);
+
+    // Check `ldlinux.c32` next to the BIOS bootfile (if in a subdir) or at TFTP root
+    let bios_dir = Path::new(&bios.filename)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let ldlinux_rel = if bios_dir.is_empty() {
+        "ldlinux.c32".to_string()
+    } else {
+        format!("{}/ldlinux.c32", bios_dir.trim_end_matches('/'))
+    };
+    let ldlinux_c32_found = crate::protocols::tftp::locate_tftp_file(cfg, &ldlinux_rel).is_some()
+        || crate::protocols::tftp::locate_tftp_file(cfg, "ldlinux.c32").is_some();
+
+    let cfg_dir = tftp_root.join("pxelinux.cfg");
+    let mut pxelinux_cfg_files = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&cfg_dir) {
+        for entry in rd.flatten() {
+            if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                pxelinux_cfg_files.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    pxelinux_cfg_files.sort();
+    let pxelinux_cfg_default_exists = pxelinux_cfg_files.iter().any(|f| f == "default");
+
+    let mut tftp_entries = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(tftp_root) {
+        for entry in rd.flatten() {
+            let mut name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                name.push('/');
+            }
+            tftp_entries.push(name);
+        }
+    }
+    tftp_entries.sort();
+
+    ClassicTftpStatus {
+        tftp_root: cfg.tftp.root_dir.clone(),
+        tftp_port: cfg.tftp.port,
+        tftp_port_standard: cfg.tftp.port == 69,
+        bios,
+        uefi_x64,
+        uefi_ia32,
+        uefi_arm64,
+        ldlinux_c32_found,
+        pxelinux_cfg_default_exists,
+        pxelinux_cfg_files,
+        tftp_entries,
+    }
+}
+
+/// Starter `pxelinux.cfg/default` template showing both pure-TFTP and LPXELINUX HTTP booting.
+pub fn default_pxelinux_cfg_template(http_base: &str) -> String {
+    format!(
+        r#"DEFAULT menu.c32
+PROMPT 0
+TIMEOUT 100
+ONTIMEOUT local
+
+MENU TITLE NetBork Custom PXELINUX Menu
+
+LABEL local
+  MENU LABEL Boot from Local Disk
+  LOCALBOOT 0
+
+LABEL linux-tftp
+  MENU LABEL Custom Linux (vmlinuz + initrd from TFTP root)
+  KERNEL vmlinuz
+  APPEND initrd=initrd.img ip=dhcp
+
+LABEL linux-http
+  MENU LABEL Custom Linux over HTTP (requires lpxelinux.0)
+  KERNEL {http_base}/netboot/images/linux/vmlinuz
+  APPEND initrd={http_base}/netboot/images/linux/initrd.img ip=dhcp
+"#,
+        http_base = http_base
+    )
 }
