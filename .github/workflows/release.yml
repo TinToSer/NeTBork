@@ -123,10 +123,11 @@ jobs:
 
             ### Highlights
             - **Multi-Protocol File Server**: HTTP/HTTPS + RFC 4918 WebDAV + FTP (`MLSD`/`PASV`/`REST`) + Windowed RFC 7440 TFTP
-            - **Zero-Alloc `O(1)` DHCPv4 + ProxyDHCP**: `5.2M+ offers/sec` core engine, sub-80 µs live UDP OFFER RTT
+            - **Zero-Alloc `O(1)` DHCPv4 + Multi-Adapter ProxyDHCP**: `5.2M+ offers/sec` core engine, sub-80 µs live UDP OFFER RTT, per-adapter Windows binding (VMware/Hyper-V/LAN)
             - **UDP + TCP DNS Server**: Local zones, wildcards, DHCP auto-DNS (`A` + `PTR`), TTL cache, blocklist sinkhole
-            - **Universal Linux & Windows NetBoot Studio**: Dynamic iPXE, `wimboot` with in-memory WinPE injection, native UEFI HTTP Boot, and built-in pure-Rust ISO9660/Joliet + UDF reader
-            - **60 FPS Embedded Web Dashboard**: Virtualized scrollbars for 10,000+ clients, live WebSocket telemetry, drag-and-drop File Explorer
+            - **Universal Linux & Windows NetBoot Studio**: Dynamic iPXE, `wimboot` with zero-config FTP staging + Unattended Install Wizard (auto GPT/MBR partitioning), native UEFI HTTP Boot, and built-in pure-Rust ISO9660/Joliet + UDF reader
+            - **Classic TFTP / Custom PXE Mode**: 1-click switch for `lpxelinux.0` / `pxelinux.0` / `syslinux.efi` / `grubx64.efi`, RFC 5071 DHCP Options 208–211, built-in `pxelinux.cfg` editor, and hybrid `+ PXELINUX` iPXE chainload profiles
+            - **60 FPS Embedded Web Dashboard**: Virtualized scrollbars for 10,000+ clients, live WebSocket telemetry, drag-and-drop File Explorer, background job progress tray
 
             📚 **Full Visual Documentation**: https://tintoser.github.io/NeTBork/
           files: dist-release/*

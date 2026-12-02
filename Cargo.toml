@@ -1,6 +1,6 @@
 [package]
 name = "netbork"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Ultrafast standalone portable multi-protocol file, DNS, DHCP/ProxyDHCP, and Linux/Windows NetBoot server with embedded Web UI"
 license = "MIT"
