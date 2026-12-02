@@ -1,6 +1,6 @@
 use crate::config::FtpConfig;
 use crate::net_utils::safe_join;
-use crate::state::AppState;
+use crate::state::{ActiveCounterGuard, AppState};
 use crate::supervisor::ServiceKind;
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
@@ -148,7 +148,7 @@ async fn write_reply(writer: &mut tokio::net::tcp::OwnedWriteHalf, code: u16, ms
     Ok(())
 }
 
-async fn handle_ftp_session(state: Arc<AppState>, stream: TcpStream, peer: SocketAddr) -> Result<()> {
+async fn handle_ftp_session(state: Arc<AppState>, stream: TcpStream, _peer: SocketAddr) -> Result<()> {
     let local_ip = stream.local_addr().map(|a| a.ip()).unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
     let _ = stream.set_nodelay(true);
     let (read_half, mut writer) = stream.into_split();
@@ -413,7 +413,6 @@ async fn handle_ftp_session(state: Arc<AppState>, stream: TcpStream, peer: Socke
                         continue;
                     }
                 };
-                let total_size = file.metadata().await.map(|m| m.len()).ok();
                 if offset > 0 {
                     let _ = file.seek(std::io::SeekFrom::Start(offset)).await;
                 }
@@ -425,16 +424,9 @@ async fn handle_ftp_session(state: Arc<AppState>, stream: TcpStream, peer: Socke
                         continue;
                     }
                 };
-                let guard = state.begin_transfer(
-                    "FTP",
-                    peer.ip().to_string(),
-                    "download",
-                    virt.clone(),
-                    total_size,
-                );
+                let _active_guard = ActiveCounterGuard::new(&state.counters.active_ftp_transfers);
 
                 let mut buf = vec![0u8; 64 * 1024];
-                let mut sent = 0u64;
                 let mut transfer_ok = true;
                 loop {
                     match file.read(&mut buf).await {
@@ -444,8 +436,6 @@ async fn handle_ftp_session(state: Arc<AppState>, stream: TcpStream, peer: Socke
                                 transfer_ok = false;
                                 break;
                             }
-                            sent += n as u64;
-                            guard.add(n as u64);
                             state.counters.bytes_tx.fetch_add(n as u64, Ordering::Relaxed);
                         }
                         Err(_) => {
@@ -455,11 +445,8 @@ async fn handle_ftp_session(state: Arc<AppState>, stream: TcpStream, peer: Socke
                     }
                 }
                 let _ = data_stream.shutdown().await;
-                drop(guard);
+                drop(_active_guard);
                 if transfer_ok {
-                    state
-                        .emit_event("ftp", "info", Some(peer.ip().to_string()), format!("RETR {} ({} bytes)", virt, sent))
-                        .await;
                     write_reply(&mut writer, 226, "Transfer complete").await?;
                 } else {
                     write_reply(&mut writer, 426, "Connection closed; transfer aborted").await?;
@@ -506,15 +493,8 @@ async fn handle_ftp_session(state: Arc<AppState>, stream: TcpStream, peer: Socke
                         continue;
                     }
                 };
-                let guard = state.begin_transfer(
-                    "FTP",
-                    peer.ip().to_string(),
-                    "upload",
-                    virt.clone(),
-                    None,
-                );
+                let _active_guard = ActiveCounterGuard::new(&state.counters.active_ftp_transfers);
                 let mut buf = vec![0u8; 64 * 1024];
-                let mut received = 0u64;
                 let mut ok = true;
                 loop {
                     match data_stream.read(&mut buf).await {
@@ -524,8 +504,6 @@ async fn handle_ftp_session(state: Arc<AppState>, stream: TcpStream, peer: Socke
                                 ok = false;
                                 break;
                             }
-                            received += n as u64;
-                            guard.add(n as u64);
                             state.counters.bytes_rx.fetch_add(n as u64, Ordering::Relaxed);
                         }
                         Err(_) => {
@@ -535,11 +513,8 @@ async fn handle_ftp_session(state: Arc<AppState>, stream: TcpStream, peer: Socke
                     }
                 }
                 let _ = file.flush().await;
-                drop(guard);
+                drop(_active_guard);
                 if ok {
-                    state
-                        .emit_event("ftp", "info", Some(peer.ip().to_string()), format!("STOR {} ({} bytes)", virt, received))
-                        .await;
                     write_reply(&mut writer, 226, "Transfer complete").await?;
                 } else {
                     write_reply(&mut writer, 451, "Error writing file").await?;

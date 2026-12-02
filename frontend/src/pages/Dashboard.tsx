@@ -23,10 +23,7 @@ import type {
   ServiceStatus,
   TelemetryEvent,
 } from '../types';
-import { ProgressBar, ProgressStats, Spinner } from '../components/Loaders';
-
-/** Max transfers rendered individually; the rest are summarised (keeps 500-client storms smooth). */
-const MAX_TRANSFER_ROWS = 40;
+import { Spinner } from '../components/Loaders';
 
 interface Props {
   overview: OverviewResponse | null;
@@ -40,7 +37,6 @@ interface Props {
 
 export default function DashboardPage({
   overview,
-  transfers,
   metrics,
   events,
   history,
@@ -236,9 +232,9 @@ export default function DashboardPage({
         </div>
       </div>
 
-      {/* Active Transfers + Live Event Stream */}
+      {/* Active Protocol Load + Service Events */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-        <TransfersPanel transfers={transfers} />
+        <ActiveLoadPanel metrics={metrics} />
 
         <div className="lg:col-span-2 bg-[#0c1322] border border-slate-800/80 rounded-2xl p-5">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
@@ -488,90 +484,61 @@ function ThroughputChart({ points }: { points: ThroughputPoint[] }) {
   );
 }
 
-/** Live transfer list: per-client progress bars with throughput & ETA, pushed every second. */
-function TransfersPanel({ transfers }: { transfers: ActiveTransfer[] }) {
-  const sorted = [...transfers].sort((a, b) => {
-    const fa = a.total_bytes ? a.bytes_transferred / a.total_bytes : 0;
-    const fb = b.total_bytes ? b.bytes_transferred / b.total_bytes : 0;
-    return fb - fa;
-  });
-  const shown = sorted.slice(0, MAX_TRANSFER_ROWS);
-  const hidden = sorted.length - shown.length;
-  const totalBytes = transfers.reduce((acc, t) => acc + (t.total_bytes ?? 0), 0);
-  const doneBytes = transfers.reduce((acc, t) => acc + t.bytes_transferred, 0);
-  const clients = new Set(transfers.map((t) => t.client)).size;
+/** Zero-overhead aggregate protocol load card (pure relaxed atomic counters, no per-device tracking). */
+function ActiveLoadPanel({ metrics }: { metrics: MetricsSnapshot | null }) {
+  const httpActive = metrics?.active_http_transfers ?? 0;
+  const tftpActive = metrics?.active_tftp_transfers ?? 0;
+  const ftpActive = metrics?.active_ftp_transfers ?? 0;
+  const totalActive = metrics?.active_transfers ?? httpActive + tftpActive + ftpActive;
 
   return (
-    <div className="bg-[#0c1322] border border-slate-800/80 rounded-2xl p-5">
-      <div className="flex items-center justify-between mb-3 gap-2">
-        <h2 className="text-sm font-semibold text-white flex items-center gap-2">
-          {transfers.length > 0 && <Spinner className="w-3.5 h-3.5 text-cyan-300" />}
-          Active Transfers ({transfers.length})
-        </h2>
-        {transfers.length > 0 && (
-          <span className="text-[11px] font-mono text-slate-400">{clients} client(s)</span>
-        )}
-      </div>
-      {transfers.length > 0 ? (
-        <>
-          {transfers.length > 1 && totalBytes > 0 && (
-            <div className="mb-3 space-y-1">
-              <ProgressBar value={doneBytes / totalBytes} size="sm" label="All transfers" />
-              <div className="text-[10px] font-mono text-slate-500">
-                {formatBytes(doneBytes)} / {formatBytes(totalBytes)} across all transfers
-              </div>
-            </div>
-          )}
-          <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1 netbork-scroll">
-            {shown.map((tr) => {
-              const frac = tr.total_bytes ? tr.bytes_transferred / tr.total_bytes : null;
-              const secs = (tr.elapsed_ms ?? 0) / 1000;
-              const rate = secs > 0.5 ? tr.bytes_transferred / secs : 0;
-              return (
-                <div
-                  key={tr.id}
-                  className="p-3 rounded-xl bg-slate-900/80 border border-slate-800 text-xs space-y-1.5"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-1.5 font-mono font-semibold">
-                      <span className="text-cyan-400">{tr.protocol}</span>
-                      <span className="text-slate-500">{tr.direction === 'upload' ? '↑' : '↓'}</span>
-                    </span>
-                    <span className="text-slate-400 font-mono truncate">{tr.client}</span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-200 truncate font-medium">{tr.filename}</span>
-                    {frac != null && (
-                      <span className="font-mono text-cyan-300 tabular-nums shrink-0">
-                        {Math.floor(frac * 100)}%
-                      </span>
-                    )}
-                  </div>
-                  <ProgressBar
-                    value={frac}
-                    size="sm"
-                    tone={tr.direction === 'upload' ? 'violet' : 'cyan'}
-                    label={tr.filename}
-                  />
-                  <ProgressStats
-                    done={tr.bytes_transferred}
-                    total={tr.total_bytes ?? 0}
-                    rate={rate}
-                    elapsedMs={tr.elapsed_ms}
-                  />
-                </div>
-              );
-            })}
-            {hidden > 0 && (
-              <div className="text-center text-[11px] text-slate-500 font-mono py-1">
-                + {hidden} more transfer(s) in flight
-              </div>
-            )}
+    <div className="bg-[#0c1322] border border-slate-800/80 rounded-2xl p-5 flex flex-col justify-between gap-4">
+      <div className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+            {totalActive > 0 && <Spinner className="w-3.5 h-3.5 text-cyan-300" />}
+            Active Transfers ({totalActive.toLocaleString()})
+          </h2>
+          <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300">
+            Zero-Overhead
+          </span>
+        </div>
+
+        <div className="space-y-2 text-xs font-mono">
+          <div className="flex items-center justify-between bg-[#070b14] border border-slate-800 rounded-xl px-3.5 py-2.5">
+            <span className="text-cyan-300">TFTP In-Flight</span>
+            <span className="text-white font-semibold tabular-nums">
+              {tftpActive.toLocaleString()}
+            </span>
           </div>
-        </>
-      ) : (
-        <div className="py-10 text-center text-xs text-slate-500">No active large transfers in flight</div>
-      )}
+          <div className="flex items-center justify-between bg-[#070b14] border border-slate-800 rounded-xl px-3.5 py-2.5">
+            <span className="text-emerald-300">HTTP / WebDAV In-Flight</span>
+            <span className="text-white font-semibold tabular-nums">
+              {httpActive.toLocaleString()}
+            </span>
+          </div>
+          <div className="flex items-center justify-between bg-[#070b14] border border-slate-800 rounded-xl px-3.5 py-2.5">
+            <span className="text-amber-300">FTP Data In-Flight</span>
+            <span className="text-white font-semibold tabular-nums">
+              {ftpActive.toLocaleString()}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div className="pt-3 border-t border-slate-800/80 space-y-1 text-[11px] font-mono text-slate-400">
+        <div className="flex justify-between">
+          <span>Aggregate TX</span>
+          <span className="text-emerald-300">{metrics ? formatBps(metrics.tx_bps) : '0 B/s'}</span>
+        </div>
+        <div className="flex justify-between">
+          <span>Aggregate RX</span>
+          <span className="text-cyan-300">{metrics ? formatBps(metrics.rx_bps) : '0 B/s'}</span>
+        </div>
+        <div className="text-[10px] font-sans text-slate-500 pt-1">
+          Atomic counters only — per-device tracking disabled for maximum 1,000+ client throughput.
+        </div>
+      </div>
     </div>
   );
 }

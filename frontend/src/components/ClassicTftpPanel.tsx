@@ -63,11 +63,12 @@ export default function ClassicTftpPanel({
 
   // pxelinux.cfg editor state
   const [cfgFile, setCfgFile] = useState('default');
-  const [newCfgName, setNewCfgName] = useState('');
+  const [cfgFilter, setCfgFilter] = useState('');
   const [cfgContent, setCfgContent] = useState('');
   const [cfgTemplate, setCfgTemplate] = useState('');
   const [cfgExists, setCfgExists] = useState(false);
   const [cfgFiles, setCfgFiles] = useState<string[]>([]);
+  const [cfgTotalFiles, setCfgTotalFiles] = useState(0);
   const [loadingCfg, setLoadingCfg] = useState(false);
   const [savingCfg, setSavingCfg] = useState(false);
 
@@ -77,21 +78,25 @@ export default function ClassicTftpPanel({
   const tftpUploadRef = useRef<HTMLInputElement>(null);
 
   const loadPxelinuxCfg = useCallback(
-    async (filename: string) => {
+    async (filename: string, query?: string) => {
       setLoadingCfg(true);
       try {
+        const qs = new URLSearchParams({ file: filename, limit: '200' });
+        if (query && query.trim()) qs.set('q', query.trim());
         const res = await apiFetch<{
           file: string;
           exists: boolean;
           content: string;
           template: string;
           files: string[];
-        }>(`/api/netboot/tftp/pxelinux-cfg?file=${encodeURIComponent(filename)}`);
+          total_files?: number;
+        }>(`/api/netboot/tftp/pxelinux-cfg?${qs.toString()}`);
         setCfgFile(res.file);
         setCfgExists(res.exists);
         setCfgContent(res.content);
         setCfgTemplate(res.template);
         setCfgFiles(res.files);
+        setCfgTotalFiles(res.total_files ?? res.files.length);
       } catch (e) {
         notify('err', (e as Error).message);
       } finally {
@@ -105,6 +110,24 @@ export default function ClassicTftpPanel({
     loadPxelinuxCfg('default');
   }, [loadPxelinuxCfg]);
 
+  // Debounced server-side filter across thousands of pxelinux.cfg/* files without reloading editor text
+  useEffect(() => {
+    const t = window.setTimeout(async () => {
+      try {
+        const qs = new URLSearchParams({ file: cfgFile, limit: '200' });
+        if (cfgFilter.trim()) qs.set('q', cfgFilter.trim());
+        const res = await apiFetch<{ files: string[]; total_files?: number }>(
+          `/api/netboot/tftp/pxelinux-cfg?${qs.toString()}`
+        );
+        setCfgFiles(res.files);
+        setCfgTotalFiles(res.total_files ?? res.files.length);
+      } catch {
+        // ignore transient filter error
+      }
+    }, 200);
+    return () => window.clearTimeout(t);
+  }, [cfgFilter, cfgFile]);
+
   const savePxelinuxCfg = async () => {
     if (!cfgFile.trim()) return;
     setSavingCfg(true);
@@ -114,7 +137,7 @@ export default function ClassicTftpPanel({
         body: JSON.stringify({ file: cfgFile.trim(), content: cfgContent }),
       });
       notify('ok', `Saved pxelinux.cfg/${cfgFile.trim()}`);
-      await loadPxelinuxCfg(cfgFile.trim());
+      await loadPxelinuxCfg(cfgFile.trim(), cfgFilter);
       await onReload();
     } catch (e) {
       notify('err', (e as Error).message);
@@ -130,18 +153,17 @@ export default function ClassicTftpPanel({
         method: 'DELETE',
       });
       notify('ok', `Deleted pxelinux.cfg/${cfgFile}`);
-      await loadPxelinuxCfg('default');
+      await loadPxelinuxCfg('default', cfgFilter);
       await onReload();
     } catch (e) {
       notify('err', (e as Error).message);
     }
   };
 
-  const openNewCfgFile = () => {
-    const name = newCfgName.trim();
+  const openFilteredOrNewCfg = () => {
+    const name = cfgFilter.trim();
     if (!name) return;
-    setNewCfgName('');
-    loadPxelinuxCfg(name);
+    loadPxelinuxCfg(name, cfgFilter);
   };
 
   const uploadToTftpRoot = async (files: FileList | File[]) => {
@@ -489,37 +511,43 @@ export default function ClassicTftpPanel({
             </div>
           </div>
 
-          {/* File selector pills + new per-MAC/IP config creator */}
-          <div className="flex flex-wrap items-center gap-1.5 text-xs">
-            {Array.from(new Set(['default', ...cfgFiles])).map((f) => (
-              <button
-                key={f}
-                type="button"
-                onClick={() => loadPxelinuxCfg(f)}
-                className={`px-2.5 py-1 rounded-lg font-mono text-[11px] border cursor-pointer transition ${
-                  cfgFile === f
-                    ? 'bg-cyan-500/20 text-cyan-200 border-cyan-500/40'
-                    : 'bg-[#070b14] text-slate-400 border-slate-800 hover:text-white'
-                }`}
+          {/* Compact Dropdown + Filter / Open-or-Create bar (scales cleanly to thousands of files) */}
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div className="flex items-center gap-2 flex-1 min-w-[220px]">
+              <select
+                aria-label="Select pxelinux.cfg file"
+                value={cfgFile}
+                onChange={(e) => loadPxelinuxCfg(e.target.value, cfgFilter)}
+                className="flex-1 bg-[#070b14] border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-xs text-white focus:outline-none focus:border-cyan-500/70"
               >
-                {f}
-              </button>
-            ))}
-            <div className="flex items-center gap-1 ml-auto">
+                {Array.from(new Set([cfgFile, 'default', ...cfgFiles])).map((f) => (
+                  <option key={f} value={f}>
+                    pxelinux.cfg/{f}
+                  </option>
+                ))}
+              </select>
+              <span className="text-[11px] font-mono text-slate-400 whitespace-nowrap">
+                {cfgTotalFiles.toLocaleString()} {cfgTotalFiles === 1 ? 'file' : 'files'}
+                {cfgFiles.length < cfgTotalFiles ? ` (showing ${cfgFiles.length})` : ''}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5">
               <input
-                value={newCfgName}
-                onChange={(e) => setNewCfgName(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && openNewCfgFile()}
-                placeholder="01-aa-bb-cc-dd-ee-ff"
-                className="w-44 bg-[#070b14] border border-slate-700 rounded-lg px-2 py-1 font-mono text-[11px] text-white"
+                value={cfgFilter}
+                onChange={(e) => setCfgFilter(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && openFilteredOrNewCfg()}
+                placeholder="Filter or open 01-aa-bb-..."
+                className="w-48 bg-[#070b14] border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-xs text-white focus:outline-none focus:border-cyan-500/70"
               />
               <button
                 type="button"
-                onClick={openNewCfgFile}
+                onClick={openFilteredOrNewCfg}
+                disabled={!cfgFilter.trim()}
                 title="Open or create per-MAC / per-IP pxelinux.cfg file"
-                className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer disabled:opacity-40"
               >
-                <Plus className="w-3 h-3" /> Open
+                <Plus className="w-3.5 h-3.5" /> Open
               </button>
             </div>
           </div>
@@ -561,7 +589,14 @@ export default function ClassicTftpPanel({
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <FolderOpen className="w-4 h-4 text-amber-400" />
-                <h3 className="text-sm font-semibold text-white">TFTP Root Files</h3>
+                <h3 className="text-sm font-semibold text-white">
+                  TFTP Root Files
+                  {status && status.tftp_entry_count > 0 && (
+                    <span className="ml-1.5 text-[11px] font-mono font-normal text-slate-400">
+                      ({status.tftp_entry_count.toLocaleString()})
+                    </span>
+                  )}
+                </h3>
               </div>
               <button
                 type="button"
@@ -640,6 +675,13 @@ export default function ClassicTftpPanel({
                       </li>
                     );
                   })}
+                  {status.tftp_entry_count > status.tftp_entries.length && (
+                    <li className="text-center text-[10px] text-slate-500 pt-1.5 border-t border-slate-800/70">
+                      Showing first {status.tftp_entries.length} of{' '}
+                      {status.tftp_entry_count.toLocaleString()} items — use File Servers for full
+                      search
+                    </li>
+                  )}
                 </ul>
               )}
             </div>

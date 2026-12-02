@@ -825,23 +825,23 @@ async fn test_200_concurrent_tftp_and_http_clients_with_live_progress() {
     let http_h = tokio::spawn(async move { run_http_server(st, false, sd_rx).await.unwrap() });
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
 
-    // Sample the live transfer registry while the storm runs.
+    // Sample the zero-overhead atomic counters while the 400-client storm runs.
     let watcher_state = state.clone();
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let watcher = tokio::spawn(async move {
-        let (mut max_seen, mut saw_partial) = (0usize, false);
+        use std::sync::atomic::Ordering;
+        let (mut max_seen, mut saw_bytes) = (0u64, false);
         loop {
-            let snap = watcher_state.transfers.snapshot();
-            max_seen = max_seen.max(snap.len());
-            saw_partial |= snap
-                .iter()
-                .any(|t| t.bytes_transferred > 0 && Some(t.bytes_transferred) < t.total_bytes);
+            let active = watcher_state.counters.active_tftp_transfers.load(Ordering::Relaxed)
+                + watcher_state.counters.active_http_transfers.load(Ordering::Relaxed);
+            max_seen = max_seen.max(active);
+            saw_bytes |= watcher_state.counters.bytes_tx.load(Ordering::Relaxed) > 0;
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
                 _ = stop_rx.changed() => break,
             }
         }
-        (max_seen, saw_partial)
+        (max_seen, saw_bytes)
     });
 
     let started = std::time::Instant::now();
@@ -907,12 +907,17 @@ async fn test_200_concurrent_tftp_and_http_clients_with_live_progress() {
     // The hot bootloader was read from disk once and then served from the shared cache.
     assert_eq!(state.file_cache.len(), 1);
 
-    // Every guard is dropped once transfers finish: the registry drains to zero.
+    // Every atomic guard is dropped once transfers finish: active counters drain cleanly to zero.
     let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !state.transfers.is_empty() && std::time::Instant::now() < drain_deadline {
+    loop {
+        let rem = state.counters.active_tftp_transfers.load(std::sync::atomic::Ordering::Relaxed)
+            + state.counters.active_http_transfers.load(std::sync::atomic::Ordering::Relaxed);
+        if rem == 0 || std::time::Instant::now() >= drain_deadline {
+            assert_eq!(rem, 0, "active transfer counters leaked entries");
+            break;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert!(state.transfers.is_empty(), "transfer registry leaked entries");
 
     let _ = sd_tx.send(true);
     let _ = tftp_h.await;
@@ -2074,6 +2079,8 @@ async fn test_classic_tftp_pxelinux_mode_rfc5071_and_chainload() {
             .unwrap(),
     )
     .unwrap();
+    // Full DHCP must NOT emit Option 60 = "PXEClient" (avoids 2-8s PXE discovery stall, matches tftpd64 speed)
+    assert!(!rfc_reply.options.contains_key(&60));
     assert_eq!(rfc_reply.options.get(&208).unwrap(), &vec![0xF1, 0x00, 0x74, 0x7E]);
     assert_eq!(
         String::from_utf8_lossy(rfc_reply.options.get(&209).unwrap()),
@@ -2084,6 +2091,20 @@ async fn test_classic_tftp_pxelinux_mode_rfc5071_and_chainload() {
         format!("http://192.168.55.10:{}/pxe/", http_port)
     );
     assert_eq!(rfc_reply.options.get(&211).unwrap(), &30u32.to_be_bytes());
+
+    // ProxyDHCP on port 67 ignores broadcast DHCPREQUEST addressed to another router (Option 54 != us)
+    let router_req = build_client_dhcp(
+        DHCP_REQUEST,
+        mac,
+        vec![
+            (54, vec![192, 168, 55, 1]),
+            (60, b"PXEClient:Arch:00000".to_vec()),
+            (93, vec![0x00, 0x00]),
+        ],
+    );
+    assert!(process_dhcp_packet(state.clone(), &router_req, true, false)
+        .await
+        .is_none());
 
     // 5. Real TFTP fetch of nested PXELINUX tree + pxelinux.cfg Web API CRUD + traversal check
     std::fs::write(tftp_root.join("lpxelinux.0"), b"LPXELINUX_BINARY").unwrap();
@@ -2102,7 +2123,7 @@ async fn test_classic_tftp_pxelinux_mode_rfc5071_and_chainload() {
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
 
     let client = reqwest::Client::new();
-    // Save pxelinux.cfg/default via API
+    // Save pxelinux.cfg/default + host-specific configs via API & test server-side filtering
     let save_resp = client
         .put(format!("{}/api/netboot/tftp/pxelinux-cfg", ui))
         .header("content-type", "application/json")
@@ -2117,6 +2138,22 @@ async fn test_classic_tftp_pxelinux_mode_rfc5071_and_chainload() {
         .await
         .unwrap();
     assert_eq!(save_resp.status(), 200);
+    std::fs::write(tftp_root.join("pxelinux.cfg").join("01-aa-bb-cc-dd-ee-01"), b"DEFAULT a").unwrap();
+    std::fs::write(tftp_root.join("pxelinux.cfg").join("01-aa-bb-cc-dd-ee-02"), b"DEFAULT b").unwrap();
+
+    let filtered: serde_json::Value = serde_json::from_slice(
+        &client
+            .get(format!("{}/api/netboot/tftp/pxelinux-cfg?file=default&q=ee-02&limit=10", ui))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(filtered["total_files"], 1);
+    assert_eq!(filtered["files"][0], "01-aa-bb-cc-dd-ee-02");
 
     // Path traversal rejected
     let bad_resp = client

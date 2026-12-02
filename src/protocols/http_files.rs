@@ -1,5 +1,5 @@
 use crate::net_utils::{guess_mime, safe_join};
-use crate::state::{AppState, TransferGuard};
+use crate::state::{ActiveCounterGuard, ActiveCounterKind, AppState, OwnedActiveCounterGuard};
 use crate::supervisor::ServiceKind;
 use anyhow::{anyhow, Context, Result};
 use axum::body::Body;
@@ -202,14 +202,6 @@ pub async fn handle_request(
             let script = crate::protocols::netboot::generate_ipxe_menu_with_base(&cfg_guard, query, &base);
             drop(cfg_guard);
             state.counters.netboot_boots.fetch_add(1, Ordering::Relaxed);
-            state
-                .emit_event(
-                    "netboot",
-                    "info",
-                    Some(peer.ip().to_string()),
-                    format!("Served dynamic iPXE menu ({})", query),
-                )
-                .await;
             return text_response(StatusCode::OK, "text/plain; charset=utf-8", script, method == Method::HEAD);
         }
         if let Some(rest) = decoded_path.strip_prefix("/netboot/entry/") {
@@ -220,14 +212,6 @@ pub async fn handle_request(
                 drop(cfg_guard);
                 if let Some(script) = script {
                     state.counters.netboot_boots.fetch_add(1, Ordering::Relaxed);
-                    state
-                        .emit_event(
-                            "netboot",
-                            "info",
-                            Some(peer.ip().to_string()),
-                            format!("Served iPXE boot script for entry '{}'", entry_id),
-                        )
-                        .await;
                     return text_response(StatusCode::OK, "text/plain; charset=utf-8", script, method == Method::HEAD);
                 }
                 return simple_response(StatusCode::NOT_FOUND, "NetBoot entry not found");
@@ -400,7 +384,7 @@ pub async fn handle_request(
 
 async fn serve_file(
     state: Arc<AppState>,
-    peer: SocketAddr,
+    _peer: SocketAddr,
     path: &Path,
     headers: &HeaderMap,
     is_head: bool,
@@ -471,36 +455,23 @@ async fn serve_file(
     // 256 KiB reads: 4x fewer blocking-pool round trips than 64 KiB for multi-GB WIM/ISO streams.
     let stream = ReaderStream::with_capacity(limited, 256 * 1024);
 
-    // Only surface sizeable downloads (kernels, initrds, WIMs, ISOs) in the live transfer list.
-    let guard = if content_len > 1024 * 1024 {
-        Some(state.begin_transfer(
-            "HTTP",
-            peer.ip().to_string(),
-            "download",
-            path.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            Some(content_len),
-        ))
-    } else {
-        None
-    };
+    // Zero-overhead atomic active transfer guard (no UUID, no DashMap, no per-client speed math).
+    let _active_guard = OwnedActiveCounterGuard::new(state.clone(), ActiveCounterKind::Http);
 
     builder
         .body(Body::from_stream(CountedStream {
             inner: stream,
             state,
-            guard,
+            _guard: _active_guard,
         }))
         .unwrap()
 }
 
-/// Byte-counting body stream: feeds global TX counters and the live transfer progress, and
-/// unregisters the transfer as soon as the body completes or the client disconnects.
+/// Zero-overhead byte-counting body stream: relaxed atomic TX counter + atomic active count.
 struct CountedStream<S> {
     inner: S,
     state: Arc<AppState>,
-    guard: Option<TransferGuard>,
+    _guard: OwnedActiveCounterGuard,
 }
 
 impl<S> futures_util::Stream for CountedStream<S>
@@ -516,20 +487,15 @@ where
         let polled = std::pin::Pin::new(&mut self.inner).poll_next(cx);
         match &polled {
             std::task::Poll::Ready(Some(Ok(chunk))) => {
-                let n = chunk.len() as u64;
-                self.state.counters.bytes_tx.fetch_add(n, Ordering::Relaxed);
-                if let Some(g) = &self.guard {
-                    g.add(n);
-                }
+                self.state
+                    .counters
+                    .bytes_tx
+                    .fetch_add(chunk.len() as u64, Ordering::Relaxed);
             }
             std::task::Poll::Ready(Some(Err(e))) => {
                 tracing::debug!("HTTP body read error: {}", e);
-                self.guard = None;
             }
-            std::task::Poll::Ready(None) => {
-                self.guard = None;
-            }
-            std::task::Poll::Pending => {}
+            _ => {}
         }
         polled
     }
@@ -595,19 +561,12 @@ async fn handle_put(
     let max_bytes = max_mb.saturating_mul(1024 * 1024);
     let mut written = 0u64;
     let mut stream = body.into_data_stream();
-    let guard = state.begin_transfer(
-        "HTTP",
-        peer.ip().to_string(),
-        "upload",
-        decoded_path.to_string(),
-        None,
-    );
+    let _active_guard = ActiveCounterGuard::new(&state.counters.active_http_transfers);
 
     while let Some(chunk_res) = stream.next().await {
         match chunk_res {
             Ok(chunk) => {
                 written += chunk.len() as u64;
-                guard.set(written);
                 if max_bytes > 0 && written > max_bytes {
                     let _ = tokio::fs::remove_file(target).await;
                     return simple_response(StatusCode::PAYLOAD_TOO_LARGE, "Upload exceeds max_upload_mb");
@@ -623,14 +582,7 @@ async fn handle_put(
         }
     }
     let _ = file.flush().await;
-    state
-        .emit_event(
-            "http_files",
-            "info",
-            Some(peer.ip().to_string()),
-            format!("PUT {} ({} bytes)", decoded_path, written),
-        )
-        .await;
+    let _ = (peer, decoded_path);
     let status = if existed {
         StatusCode::NO_CONTENT
     } else {

@@ -28,6 +28,10 @@ export interface MetricsSnapshot {
   dhcp_packets: number;
   dhcp_active_leases: number;
   netboot_boots: number;
+  active_transfers?: number;
+  active_http_transfers?: number;
+  active_tftp_transfers?: number;
+  active_ftp_transfers?: number;
   bytes_tx: number;
   bytes_rx: number;
   tx_bps: number;
@@ -341,7 +345,9 @@ export interface ClassicTftpStatus {
   uefi_arm64: ClassicTftpBootfileStatus;
   ldlinux_c32_found: boolean;
   pxelinux_cfg_default_exists: boolean;
+  pxelinux_cfg_count: number;
   pxelinux_cfg_files: string[];
+  tftp_entry_count: number;
   tftp_entries: string[];
 }
 

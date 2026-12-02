@@ -887,8 +887,37 @@ pub struct ClassicTftpStatus {
     pub uefi_arm64: ClassicTftpBootfileStatus,
     pub ldlinux_c32_found: bool,
     pub pxelinux_cfg_default_exists: bool,
+    pub pxelinux_cfg_count: usize,
     pub pxelinux_cfg_files: Vec<String>,
+    pub tftp_entry_count: usize,
     pub tftp_entries: Vec<String>,
+}
+
+/// Lists filenames inside `<tftp_root>/pxelinux.cfg`, optionally filtered by substring `query`
+/// (case-insensitive) and capped to `limit` entries with `"default"` always sorted first.
+/// Returns `(total_matching_count, capped_files)`.
+pub fn list_pxelinux_cfg_files(
+    cfg: &AppConfig,
+    query: &str,
+    limit: usize,
+) -> (usize, Vec<String>) {
+    let cfg_dir = Path::new(&cfg.tftp.root_dir).join("pxelinux.cfg");
+    let q = query.trim().to_ascii_lowercase();
+    let mut matched = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&cfg_dir) {
+        for entry in rd.flatten() {
+            if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if q.is_empty() || name.to_ascii_lowercase().contains(&q) {
+                    matched.push(name);
+                }
+            }
+        }
+    }
+    matched.sort_by(|a, b| (a != "default", a).cmp(&(b != "default", b)));
+    let total = matched.len();
+    matched.truncate(limit);
+    (total, matched)
 }
 
 fn check_bootfile(cfg: &AppConfig, filename: &str) -> ClassicTftpBootfileStatus {
@@ -909,8 +938,10 @@ fn check_bootfile(cfg: &AppConfig, filename: &str) -> ClassicTftpBootfileStatus 
 }
 
 /// Inspects the TFTP root and resolves each configured Classic PXE bootfile using the exact same
-/// lookup rules as the TFTP server.
+/// lookup rules as the TFTP server. Caps returned filename lists so 10,000-file directories never
+/// bloat `GET /api/netboot`.
 pub fn inspect_classic_tftp(cfg: &AppConfig) -> ClassicTftpStatus {
+    const LIST_CAP: usize = 200;
     let tftp_root = Path::new(&cfg.tftp.root_dir);
     let bios = check_bootfile(cfg, &cfg.netboot.classic_bios_bootfile);
     let uefi_x64 = check_bootfile(cfg, &cfg.netboot.classic_uefi_x64_bootfile);
@@ -930,17 +961,8 @@ pub fn inspect_classic_tftp(cfg: &AppConfig) -> ClassicTftpStatus {
     let ldlinux_c32_found = crate::protocols::tftp::locate_tftp_file(cfg, &ldlinux_rel).is_some()
         || crate::protocols::tftp::locate_tftp_file(cfg, "ldlinux.c32").is_some();
 
-    let cfg_dir = tftp_root.join("pxelinux.cfg");
-    let mut pxelinux_cfg_files = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&cfg_dir) {
-        for entry in rd.flatten() {
-            if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                pxelinux_cfg_files.push(entry.file_name().to_string_lossy().into_owned());
-            }
-        }
-    }
-    pxelinux_cfg_files.sort();
-    let pxelinux_cfg_default_exists = pxelinux_cfg_files.iter().any(|f| f == "default");
+    let pxelinux_cfg_default_exists = tftp_root.join("pxelinux.cfg").join("default").is_file();
+    let (pxelinux_cfg_count, pxelinux_cfg_files) = list_pxelinux_cfg_files(cfg, "", LIST_CAP);
 
     let mut tftp_entries = Vec::new();
     if let Ok(rd) = std::fs::read_dir(tftp_root) {
@@ -953,6 +975,8 @@ pub fn inspect_classic_tftp(cfg: &AppConfig) -> ClassicTftpStatus {
         }
     }
     tftp_entries.sort();
+    let tftp_entry_count = tftp_entries.len();
+    tftp_entries.truncate(LIST_CAP);
 
     ClassicTftpStatus {
         tftp_root: cfg.tftp.root_dir.clone(),
@@ -964,7 +988,9 @@ pub fn inspect_classic_tftp(cfg: &AppConfig) -> ClassicTftpStatus {
         uefi_arm64,
         ldlinux_c32_found,
         pxelinux_cfg_default_exists,
+        pxelinux_cfg_count,
         pxelinux_cfg_files,
+        tftp_entry_count,
         tftp_entries,
     }
 }

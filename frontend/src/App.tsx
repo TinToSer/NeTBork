@@ -162,7 +162,7 @@ export default function App() {
               {overview?.server_name || 'NetBork'}
             </div>
             <div className="text-[11px] font-mono text-cyan-400/90 mt-1">
-              v{overview?.version || '1.1.0'} · Rust Async
+              v{overview?.version || '1.2.1'} · Rust Async
             </div>
           </div>
         </div>

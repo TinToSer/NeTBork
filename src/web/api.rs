@@ -10,7 +10,7 @@ use crate::protocols::unattend::{build_answer_file, read_wim_images, Layout};
 use crate::protocols::netboot::{
     default_pxelinux_cfg_template, download_bootloader_asset, generate_entry_script,
     generate_ipxe_menu, import_iso_image, inspect_classic_tftp, is_known_bootloader,
-    list_bootloader_assets,
+    list_bootloader_assets, list_pxelinux_cfg_files,
 };
 use crate::state::AppState;
 use crate::supervisor::ServiceKind;
@@ -102,7 +102,7 @@ async fn get_overview(State(state): State<Arc<AppState>>) -> Json<serde_json::Va
     let cfg = state.config.read().await.clone();
     let metrics = state.metrics_snapshot().await;
     let services = state.supervisor.list_statuses().await;
-    let transfers = state.transfers.snapshot();
+    let transfers = state.transfers.snapshot_capped(25);
     let events: Vec<_> = state.events.read().await.iter().rev().take(60).cloned().collect();
     let interfaces = list_interfaces();
 
@@ -1079,6 +1079,8 @@ async fn preview_netboot(
 #[derive(Deserialize)]
 struct PxelinuxCfgQuery {
     file: Option<String>,
+    q: Option<String>,
+    limit: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -1119,13 +1121,20 @@ async fn get_pxelinux_cfg(
     } else {
         (false, String::new())
     };
-    let status = inspect_classic_tftp(&cfg);
+    let filter_q = q.q.unwrap_or_default();
+    let limit = q.limit.unwrap_or(200).clamp(1, 500);
+    let (total_files, files) = tokio::task::spawn_blocking(move || {
+        list_pxelinux_cfg_files(&cfg, &filter_q, limit)
+    })
+    .await
+    .unwrap_or_default();
     Ok(Json(json!({
         "file": file,
         "exists": exists,
         "content": content,
         "template": template,
-        "files": status.pxelinux_cfg_files
+        "files": files,
+        "total_files": total_files
     })))
 }
 

@@ -123,6 +123,24 @@ impl TransferRegistry {
         out.sort_by(|a, b| a.started_at.cmp(&b.started_at));
         out
     }
+
+    /// Bounded snapshot for high-volume WebSocket / overview payloads (at most `limit` rows,
+    /// avoiding multi-megabyte JSON frames when 1,000+ clients transfer simultaneously).
+    pub fn snapshot_capped(&self, limit: usize) -> Vec<ActiveTransfer> {
+        let mut out: Vec<ActiveTransfer> = self
+            .inner
+            .iter()
+            .take(limit)
+            .map(|slot| {
+                let mut info = slot.info.clone();
+                info.bytes_transferred = slot.bytes.load(Ordering::Relaxed);
+                info.elapsed_ms = slot.started.elapsed().as_millis() as u64;
+                info
+            })
+            .collect();
+        out.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+        out
+    }
 }
 
 /// RAII handle for a live transfer: updates are a single relaxed atomic add, and dropping the
@@ -169,6 +187,10 @@ pub struct MetricsSnapshot {
     pub dhcp_packets: u64,
     pub dhcp_active_leases: usize,
     pub netboot_boots: u64,
+    pub active_transfers: usize,
+    pub active_http_transfers: u64,
+    pub active_tftp_transfers: u64,
+    pub active_ftp_transfers: u64,
     pub bytes_tx: u64,
     pub bytes_rx: u64,
     pub tx_bps: u64,
@@ -187,10 +209,70 @@ pub struct LiveCounters {
     pub dns_blocked: AtomicU64,
     pub dhcp_packets: AtomicU64,
     pub netboot_boots: AtomicU64,
+    pub active_http_transfers: AtomicU64,
+    pub active_tftp_transfers: AtomicU64,
+    pub active_ftp_transfers: AtomicU64,
     pub bytes_tx: AtomicU64,
     pub bytes_rx: AtomicU64,
     pub event_seq: AtomicU64,
     pub dns_log_seq: AtomicU64,
+}
+
+/// Zero-allocation RAII counter guard: one relaxed atomic increment on entry and one decrement
+/// on drop. Zero heap allocations, zero locks, zero timestamps on protocol hot paths.
+pub struct ActiveCounterGuard<'a> {
+    counter: &'a AtomicU64,
+}
+
+impl<'a> ActiveCounterGuard<'a> {
+    #[inline(always)]
+    pub fn new(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self { counter }
+    }
+}
+
+impl Drop for ActiveCounterGuard<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Owned zero-allocation-per-transfer variant for `'static` stream bodies (just an `Arc` clone).
+pub struct OwnedActiveCounterGuard {
+    state: Arc<AppState>,
+    kind: ActiveCounterKind,
+}
+
+#[derive(Clone, Copy)]
+pub enum ActiveCounterKind {
+    Http,
+    Tftp,
+    Ftp,
+}
+
+impl OwnedActiveCounterGuard {
+    #[inline(always)]
+    pub fn new(state: Arc<AppState>, kind: ActiveCounterKind) -> Self {
+        match kind {
+            ActiveCounterKind::Http => state.counters.active_http_transfers.fetch_add(1, Ordering::Relaxed),
+            ActiveCounterKind::Tftp => state.counters.active_tftp_transfers.fetch_add(1, Ordering::Relaxed),
+            ActiveCounterKind::Ftp => state.counters.active_ftp_transfers.fetch_add(1, Ordering::Relaxed),
+        };
+        Self { state, kind }
+    }
+}
+
+impl Drop for OwnedActiveCounterGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        match self.kind {
+            ActiveCounterKind::Http => self.state.counters.active_http_transfers.fetch_sub(1, Ordering::Relaxed),
+            ActiveCounterKind::Tftp => self.state.counters.active_tftp_transfers.fetch_sub(1, Ordering::Relaxed),
+            ActiveCounterKind::Ftp => self.state.counters.active_ftp_transfers.fetch_sub(1, Ordering::Relaxed),
+        };
+    }
 }
 
 pub struct AppState {
@@ -201,6 +283,7 @@ pub struct AppState {
     pub last_rates: RwLock<(u64, u64)>, // (tx_bps, rx_bps)
     pub events: RwLock<VecDeque<TelemetryEvent>>,
     pub dns_logs: RwLock<VecDeque<DnsQueryLogEntry>>,
+    pub event_throttle: DashMap<&'static str, AtomicU64>,
     pub transfers: Arc<TransferRegistry>,
     pub jobs: Arc<JobRegistry>,
     pub file_cache: Arc<FileCache>,
@@ -244,6 +327,7 @@ impl AppState {
             last_rates: RwLock::new((0, 0)),
             events: RwLock::new(VecDeque::with_capacity(500)),
             dns_logs: RwLock::new(VecDeque::with_capacity(500)),
+            event_throttle: DashMap::new(),
             transfers: Arc::new(TransferRegistry::default()),
             jobs: Arc::new(JobRegistry::default()),
             file_cache: Arc::new(FileCache::new(BOOT_CACHE_BUDGET_BYTES, BOOT_CACHE_MAX_FILE_BYTES)),
@@ -289,6 +373,47 @@ impl AppState {
             logs.push_back(ev.clone());
         }
         let _ = self.event_tx.send(WsBroadcastMsg::Event(ev));
+    }
+
+    /// Non-blocking, per-service rate-limited telemetry emitter for high-volume hot paths
+    /// (DHCP, TFTP, NetBoot). Never acquires async locks on the caller's thread and silently
+    /// drops excess events during 1,000+ client boot storms so packet handling stays lock-free
+    /// and the Web UI is never flooded.
+    #[inline]
+    pub fn emit_event_throttled(
+        self: &Arc<Self>,
+        service: &'static str,
+        level: &'static str,
+        min_interval_ms: u64,
+        client_fn: impl FnOnce() -> Option<String>,
+        msg_fn: impl FnOnce() -> String,
+    ) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let entry = self
+            .event_throttle
+            .entry(service)
+            .or_insert_with(|| AtomicU64::new(0));
+        let prev = entry.value().load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) < min_interval_ms {
+            return;
+        }
+        if entry
+            .value()
+            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        drop(entry);
+        let st = self.clone();
+        let client = client_fn();
+        let msg = msg_fn();
+        tokio::spawn(async move {
+            st.emit_event(service, level, client, msg).await;
+        });
     }
 
     pub async fn record_dns_query(
@@ -337,6 +462,10 @@ impl AppState {
     pub async fn metrics_snapshot(&self) -> MetricsSnapshot {
         let (tx_bps, rx_bps) = *self.last_rates.read().await;
         let active_leases = self.leases.active_count().await;
+        let active_http = self.counters.active_http_transfers.load(Ordering::Relaxed);
+        let active_tftp = self.counters.active_tftp_transfers.load(Ordering::Relaxed);
+        let active_ftp = self.counters.active_ftp_transfers.load(Ordering::Relaxed);
+        let active_total = (active_http + active_tftp + active_ftp) as usize + self.transfers.len();
         MetricsSnapshot {
             uptime_secs: (Utc::now() - self.started_at).num_seconds().max(0) as u64,
             http_requests: self.counters.http_requests.load(Ordering::Relaxed),
@@ -350,6 +479,10 @@ impl AppState {
             dhcp_packets: self.counters.dhcp_packets.load(Ordering::Relaxed),
             dhcp_active_leases: active_leases,
             netboot_boots: self.counters.netboot_boots.load(Ordering::Relaxed),
+            active_transfers: active_total,
+            active_http_transfers: active_http,
+            active_tftp_transfers: active_tftp,
+            active_ftp_transfers: active_ftp,
             bytes_tx: self.counters.bytes_tx.load(Ordering::Relaxed),
             bytes_rx: self.counters.bytes_rx.load(Ordering::Relaxed),
             tx_bps,
@@ -366,12 +499,12 @@ impl AppState {
         Ok(())
     }
 
-    /// Background ticker computing bytes/sec throughput and pushing live metrics snapshots over WebSocket.
+    /// Background ticker computing global aggregate bytes/sec throughput from relaxed atomics
+    /// and pushing a single fixed-size 1Hz metrics frame over WebSocket.
     pub fn spawn_metrics_ticker(state: Arc<Self>) {
         tokio::spawn(async move {
             let mut prev_tx = 0u64;
             let mut prev_rx = 0u64;
-            let mut had_transfers = false;
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
             loop {
                 interval.tick().await;
@@ -384,15 +517,6 @@ impl AppState {
                 *state.last_rates.write().await = (tx_bps, rx_bps);
                 let snap = state.metrics_snapshot().await;
                 let _ = state.event_tx.send(WsBroadcastMsg::Metrics(snap));
-
-                // Push live transfer progress; send one final empty list when everything drains.
-                let has_transfers = !state.transfers.is_empty();
-                if has_transfers || had_transfers {
-                    let _ = state
-                        .event_tx
-                        .send(WsBroadcastMsg::Transfers(state.transfers.snapshot()));
-                }
-                had_transfers = has_transfers;
             }
         });
     }

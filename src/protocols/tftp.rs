@@ -1,11 +1,11 @@
 use crate::config::AppConfig;
 use crate::net_utils::{bind_udp_socket, safe_join};
-use crate::state::AppState;
+use crate::state::{ActiveCounterGuard, AppState};
 use crate::supervisor::ServiceKind;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -22,12 +22,70 @@ const OP_ACK: u16 = 4;
 const OP_ERROR: u16 = 5;
 const OP_OACK: u16 = 6;
 
+/// Immutable runtime config captured once on TFTP start so hot RRQs never lock or clone `AppConfig`.
+struct TftpRuntime {
+    root_dir: PathBuf,
+    bootloaders_dir: PathBuf,
+    http_root_dir: PathBuf,
+    bind_ip: Option<IpAddr>,
+    allow_write: bool,
+    max_blksize: usize,
+    max_windowsize: usize,
+    timeout_secs: u64,
+    max_retries: u8,
+}
+
+impl TftpRuntime {
+    fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            root_dir: PathBuf::from(&cfg.tftp.root_dir),
+            bootloaders_dir: cfg.bootloaders_dir(),
+            http_root_dir: PathBuf::from(&cfg.http_files.root_dir),
+            bind_ip: cfg.tftp.bind_ip.parse::<IpAddr>().ok().filter(|ip| !ip.is_unspecified()),
+            allow_write: cfg.tftp.allow_write,
+            max_blksize: cfg.tftp.max_blksize.clamp(512, 65464) as usize,
+            max_windowsize: cfg.tftp.max_windowsize.clamp(1, 64) as usize,
+            timeout_secs: cfg.tftp.timeout_secs.max(1) as u64,
+            max_retries: cfg.tftp.max_retries,
+        }
+    }
+
+    fn resolve_read_path(&self, req_name: &str) -> Option<PathBuf> {
+        let cleaned = req_name.replace('\\', "/").trim_start_matches('/').to_string();
+        if cleaned.is_empty() {
+            return None;
+        }
+        if let Ok(p) = safe_join(&self.root_dir, &cleaned) {
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let stripped_boot = cleaned.strip_prefix("bootloaders/").unwrap_or(&cleaned);
+        if let Ok(p) = safe_join(&self.bootloaders_dir, stripped_boot) {
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        if let Ok(p) = safe_join(&self.http_root_dir, &cleaned) {
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+}
+
 pub async fn run_tftp_server(
     state: Arc<AppState>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    let cfg = state.config.read().await.tftp.clone();
-    let bind_str = format!("{}:{}", cfg.bind_ip, cfg.port);
+    let (bind_str, rt) = {
+        let cfg = state.config.read().await;
+        (
+            format!("{}:{}", cfg.tftp.bind_ip, cfg.tftp.port),
+            Arc::new(TftpRuntime::from_config(&cfg)),
+        )
+    };
     let addr: SocketAddr = bind_str
         .parse()
         .with_context(|| format!("Invalid TFTP bind address: {}", bind_str))?;
@@ -62,8 +120,9 @@ pub async fn run_tftp_server(
                 }
                 let packet = buf[..len].to_vec();
                 let st = state.clone();
+                let rt_c = rt.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_tftp_request(st, peer, &packet).await {
+                    if let Err(e) = handle_tftp_request(st, rt_c, peer, &packet).await {
                         tracing::debug!("TFTP transfer error for {}: {:#}", peer, e);
                     }
                 });
@@ -125,10 +184,6 @@ pub fn locate_tftp_file(cfg: &AppConfig, req_name: &str) -> Option<(PathBuf, &'s
         }
     }
     None
-}
-
-fn resolve_tftp_read_path(cfg: &AppConfig, req_name: &str) -> Option<PathBuf> {
-    locate_tftp_file(cfg, req_name).map(|(p, _)| p)
 }
 
 /// Where RRQ data blocks come from: a shared cached buffer (hot boot files) or the file on disk.
@@ -204,29 +259,33 @@ async fn send_error(sock: &UdpSocket, peer: SocketAddr, code: u16, msg: &str) {
     let _ = sock.send_to(&pkt, peer).await;
 }
 
-async fn handle_tftp_request(state: Arc<AppState>, peer: SocketAddr, packet: &[u8]) -> Result<()> {
+async fn handle_tftp_request(
+    state: Arc<AppState>,
+    rt: Arc<TftpRuntime>,
+    peer: SocketAddr,
+    packet: &[u8],
+) -> Result<()> {
     let Some((opcode, filename, _mode, opts)) = parse_rq_packet(packet) else {
         return Ok(());
     };
 
-    let cfg = state.config.read().await.clone();
     // Bind ephemeral UDP TID socket per RFC 1350. When the server is pinned to a specific
     // interface, reply from that same IP: many PXE ROMs drop DATA packets whose source IP
     // differs from the address they sent the RRQ to (common on multi-homed hosts).
-    let bind_addr: SocketAddr = match cfg.tftp.bind_ip.parse::<std::net::IpAddr>() {
-        Ok(ip) if !ip.is_unspecified() && ip.is_ipv4() == peer.is_ipv4() => SocketAddr::new(ip, 0),
+    let bind_addr: SocketAddr = match rt.bind_ip {
+        Some(ip) if ip.is_ipv4() == peer.is_ipv4() => SocketAddr::new(ip, 0),
         _ if peer.is_ipv4() => "0.0.0.0:0".parse().unwrap(),
         _ => "[::]:0".parse().unwrap(),
     };
     let sock = UdpSocket::bind(bind_addr).await?;
 
     let mut blksize: usize = 512;
-    let mut timeout_secs: u64 = cfg.tftp.timeout_secs.max(1) as u64;
+    let mut timeout_secs: u64 = rt.timeout_secs;
     let mut windowsize: usize = 1;
     let mut ack_opts: Vec<(String, String)> = Vec::new();
 
     if let Some(bs) = opts.get("blksize").and_then(|v| v.parse::<usize>().ok()) {
-        let negotiated = bs.clamp(8, cfg.tftp.max_blksize.clamp(512, 65464) as usize);
+        let negotiated = bs.clamp(8, rt.max_blksize);
         blksize = negotiated;
         ack_opts.push(("blksize".to_string(), negotiated.to_string()));
     }
@@ -236,7 +295,7 @@ async fn handle_tftp_request(state: Arc<AppState>, peer: SocketAddr, packet: &[u
         ack_opts.push(("timeout".to_string(), negotiated.to_string()));
     }
     if let Some(ws) = opts.get("windowsize").and_then(|v| v.parse::<usize>().ok()) {
-        let negotiated = ws.clamp(1, cfg.tftp.max_windowsize.clamp(1, 64) as usize);
+        let negotiated = ws.clamp(1, rt.max_windowsize);
         windowsize = negotiated;
         ack_opts.push(("windowsize".to_string(), negotiated.to_string()));
     }
@@ -244,16 +303,8 @@ async fn handle_tftp_request(state: Arc<AppState>, peer: SocketAddr, packet: &[u
     state.counters.tftp_transfers.fetch_add(1, Ordering::Relaxed);
 
     if opcode == OP_RRQ {
-        let Some(path) = resolve_tftp_read_path(&cfg, &filename) else {
+        let Some(path) = rt.resolve_read_path(&filename) else {
             send_error(&sock, peer, 1, "File not found").await;
-            state
-                .emit_event(
-                    "tftp",
-                    "warn",
-                    Some(peer.ip().to_string()),
-                    format!("RRQ '{}' not found", filename),
-                )
-                .await;
             return Ok(());
         };
 
@@ -285,7 +336,7 @@ async fn handle_tftp_request(state: Arc<AppState>, peer: SocketAddr, packet: &[u
             }
             let mut ack_buf = [0u8; 512];
             let mut oack_ok = false;
-            for _ in 0..=cfg.tftp.max_retries {
+            for _ in 0..=rt.max_retries {
                 sock.send_to(&oack, peer).await?;
                 match tokio::time::timeout(Duration::from_secs(timeout_secs), sock.recv_from(&mut ack_buf)).await {
                     Ok(Ok((n, src))) if src == peer && n >= 4 => {
@@ -307,18 +358,12 @@ async fn handle_tftp_request(state: Arc<AppState>, peer: SocketAddr, packet: &[u
             }
         }
 
-        let guard = state.begin_transfer(
-            "TFTP",
-            peer.ip().to_string(),
-            "download",
-            filename.clone(),
-            Some(file_size),
-        );
+        // Zero-allocation atomic counter guard (no UUID, no DashMap, no per-device speed math).
+        let _active_guard = ActiveCounterGuard::new(&state.counters.active_tftp_transfers);
 
         let total_blocks = (file_size / blksize as u64) + 1; // Always terminates with < blksize packet
         let mut next_block_idx: u64 = 0; // 0-based index; wire block num = ((idx + 1) & 0xFFFF) as u16
         let mut ack_buf = [0u8; 512];
-        let mut bytes_sent_total = 0u64;
         let mut window_packets: Vec<(u16, Vec<u8>)> = Vec::with_capacity(windowsize);
 
         'transfer: while next_block_idx < total_blocks {
@@ -329,7 +374,7 @@ async fn handle_tftp_request(state: Arc<AppState>, peer: SocketAddr, packet: &[u
 
             let last_wire_blk = window_packets.last().unwrap().0;
             let mut acked = false;
-            for _attempt in 0..=cfg.tftp.max_retries {
+            for _attempt in 0..=rt.max_retries {
                 for (_, pkt) in &window_packets {
                     sock.send_to(pkt, peer).await?;
                 }
@@ -350,18 +395,14 @@ async fn handle_tftp_request(state: Arc<AppState>, peer: SocketAddr, packet: &[u
                             if op == OP_ACK {
                                 if ack_blk == last_wire_blk {
                                     let chunk_bytes: u64 = window_packets.iter().map(|(_, p)| (p.len() - 4) as u64).sum();
-                                    bytes_sent_total += chunk_bytes;
                                     state.counters.bytes_tx.fetch_add(chunk_bytes, Ordering::Relaxed);
-                                    guard.set(bytes_sent_total);
                                     next_block_idx += win_count as u64;
                                     acked = true;
                                     break;
                                 } else if let Some(pos) = window_packets.iter().position(|(b, _)| *b == ack_blk) {
                                     let advance = pos + 1;
                                     let chunk_bytes: u64 = window_packets[..advance].iter().map(|(_, p)| (p.len() - 4) as u64).sum();
-                                    bytes_sent_total += chunk_bytes;
                                     state.counters.bytes_tx.fetch_add(chunk_bytes, Ordering::Relaxed);
-                                    guard.set(bytes_sent_total);
                                     next_block_idx += advance as u64;
                                     acked = true;
                                     break;
@@ -379,25 +420,12 @@ async fn handle_tftp_request(state: Arc<AppState>, peer: SocketAddr, packet: &[u
                 break;
             }
         }
-
-        drop(guard);
-        state
-            .emit_event(
-                "tftp",
-                "info",
-                Some(peer.ip().to_string()),
-                format!(
-                    "RRQ '{}' completed ({} bytes, blksize={}, window={})",
-                    filename, bytes_sent_total, blksize, windowsize
-                ),
-            )
-            .await;
     } else if opcode == OP_WRQ {
-        if !cfg.tftp.allow_write {
+        if !rt.allow_write {
             send_error(&sock, peer, 2, "TFTP write access disabled").await;
             return Ok(());
         }
-        let target = match safe_join(Path::new(&cfg.tftp.root_dir), &filename) {
+        let target = match safe_join(&rt.root_dir, &filename) {
             Ok(p) => p,
             Err(_) => {
                 send_error(&sock, peer, 2, "Access violation").await;
@@ -429,9 +457,9 @@ async fn handle_tftp_request(state: Arc<AppState>, peer: SocketAddr, packet: &[u
             sock.send_to(&ack0, peer).await?;
         }
 
+        let _active_guard = ActiveCounterGuard::new(&state.counters.active_tftp_transfers);
         let mut expected_blk: u16 = 1;
         let mut data_buf = vec![0u8; 4 + blksize];
-        let mut total_rx = 0u64;
 
         loop {
             match tokio::time::timeout(Duration::from_secs(timeout_secs), sock.recv_from(&mut data_buf)).await {
@@ -441,7 +469,6 @@ async fn handle_tftp_request(state: Arc<AppState>, peer: SocketAddr, packet: &[u
                     if op == OP_DATA && blk == expected_blk {
                         let payload = &data_buf[4..n];
                         file.write_all(payload).await?;
-                        total_rx += payload.len() as u64;
                         state.counters.bytes_rx.fetch_add(payload.len() as u64, Ordering::Relaxed);
                         let ack = [
                             (OP_ACK >> 8) as u8,
@@ -471,14 +498,6 @@ async fn handle_tftp_request(state: Arc<AppState>, peer: SocketAddr, packet: &[u
             }
         }
         let _ = file.flush().await;
-        state
-            .emit_event(
-                "tftp",
-                "info",
-                Some(peer.ip().to_string()),
-                format!("WRQ '{}' completed ({} bytes)", filename, total_rx),
-            )
-            .await;
     }
 
     Ok(())
