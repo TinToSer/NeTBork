@@ -50,10 +50,6 @@ jobs:
             os: windows-latest
             bin: netbork.exe
             artifact: netbork-windows-x86_64.exe
-          - label: macOS ARM64
-            os: macos-latest
-            bin: netbork
-            artifact: netbork-macos-aarch64
     steps:
       - uses: actions/checkout@v4
       - name: Download compiled frontend dist
