@@ -288,6 +288,18 @@ pub async fn handle_request(
                 serve_file(state, peer, &target, req.headers(), is_head).await
             } else if target.is_dir() {
                 if dir_listing {
+                    // For interactive browsers hitting `/dir` without a trailing slash, redirect to
+                    // `/dir/` so relative `<a href="file">` links resolve inside `/dir/`. CLI/netboot
+                    // clients (`Wget`, `curl`, BusyBox initrds) get `200 OK` directly with relative links.
+                    if decoded_path != "/" && !decoded_path.ends_with('/') && is_browser_request(req.headers()) {
+                        let location = encode_href(&decoded_path, true);
+                        return Response::builder()
+                            .status(StatusCode::MOVED_PERMANENTLY)
+                            .header(header::LOCATION, location)
+                            .header(header::CONTENT_LENGTH, "0")
+                            .body(Body::empty())
+                            .unwrap();
+                    }
                     serve_directory_html(&target, &decoded_path, is_head).await
                 } else {
                     simple_response(StatusCode::FORBIDDEN, "Directory listing disabled")
@@ -752,6 +764,18 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+fn is_browser_request(headers: &HeaderMap) -> bool {
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let accept = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    ua.starts_with("Mozilla/") && accept.contains("text/html")
+}
+
 async fn serve_directory_html(dir: &Path, decoded_path: &str, is_head: bool) -> Response<Body> {
     let mut entries = Vec::new();
     if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
@@ -771,32 +795,28 @@ async fn serve_directory_html(dir: &Path, decoded_path: &str, is_head: bool) -> 
     entries.sort_by(|a, b| (!a.1, a.0.to_lowercase()).cmp(&(!b.1, b.0.to_lowercase())));
 
     let clean_path = if decoded_path.is_empty() { "/" } else { decoded_path };
-    let base_href = if clean_path.ends_with('/') {
-        clean_path.to_string()
-    } else {
-        format!("{}/", clean_path)
-    };
 
     let mut rows = String::new();
     if clean_path != "/" {
-        rows.push_str(
-            r#"<tr><td><a href="../">📁 .. (Parent Directory)</a></td><td>-</td><td>-</td></tr>"#,
-        );
+        rows.push_str("<tr><td><a href=\"../\">..</a></td><td class=\"size\">-</td><td class=\"date\">-</td></tr>\n");
     }
     for (name, is_dir, size, mtime) in entries {
-        let href = encode_href(&format!("{}{}", base_href, name), is_dir);
-        let icon = if is_dir { "📁" } else { "📄" };
+        let encoded = utf8_percent_encode(&name, PATH_ENCODE_SET).to_string();
+        let href = if is_dir {
+            format!("{}/", encoded)
+        } else {
+            encoded
+        };
         let disp = html_escape(&name);
         let size_str = if is_dir {
             "-".to_string()
         } else {
             format_size(size)
         };
-        let date_str = mtime.format("%Y-%m-%d %H:%M UTC").to_string();
+        let date_str = mtime.format("%Y-%m-%d %H:%M:%S UTC").to_string();
         rows.push_str(&format!(
-            r#"<tr><td><a href="{}">{} {}{}</a></td><td>{}</td><td>{}</td></tr>"#,
+            "<tr><td><a href=\"{}\">{}{}</a></td><td class=\"size\">{}</td><td class=\"date\">{}</td></tr>\n",
             href,
-            icon,
             disp,
             if is_dir { "/" } else { "" },
             size_str,
@@ -805,29 +825,40 @@ async fn serve_directory_html(dir: &Path, decoded_path: &str, is_head: bool) -> 
     }
 
     let html = format!(
-        r#"<!doctype html><html><head><meta charset="utf-8"><title>NetBork Index — {}</title>
+        r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Index of {path}</title>
 <style>
 body{{font-family:system-ui,-apple-system,sans-serif;background:#090d16;color:#e2e8f0;margin:0;padding:2rem}}
 .wrap{{max-width:980px;margin:0 auto}}
-h1{{font-size:1.25rem;color:#38bdf8;margin-bottom:.25rem}}
-.sub{{color:#64748b;font-size:.85rem;margin-bottom:1.5rem}}
+h1{{font-size:1.25rem;color:#38bdf8;margin-bottom:1rem}}
 table{{width:100%;border-collapse:collapse;background:#0f172a;border-radius:10px;overflow:hidden;border:1px solid #1e293b}}
 th,td{{text-align:left;padding:.7rem 1rem;border-bottom:1px solid #1e293b;font-size:.9rem}}
 th{{color:#94a3b8;font-weight:600;background:#111c33}}
 a{{color:#7dd3fc;text-decoration:none}}
 a:hover{{text-decoration:underline;color:#bae6fd}}
 tr:hover{{background:#16223a}}
+.size{{color:#94a3b8}}
+.date{{color:#94a3b8}}
 </style></head><body><div class="wrap">
-<h1>NetBork File Index: {}</h1>
-<div class="sub">HTTP + WebDAV File Server</div>
-<table><thead><tr><th>Name</th><th>Size</th><th>Modified</th></tr></thead><tbody>{}</tbody></table>
+<h1>Index of {path}</h1>
+<table><thead><tr><th>Name</th><th class="size">Size</th><th class="date">Modified</th></tr></thead><tbody>
+{rows}</tbody></table>
 </div></body></html>"#,
-        html_escape(clean_path),
-        html_escape(clean_path),
-        rows
+        path = html_escape(clean_path),
+        rows = rows
     );
 
-    text_response(StatusCode::OK, "text/html; charset=utf-8", html, is_head)
+    let len = html.len();
+    let builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::SERVER, "NetBork")
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CONTENT_LENGTH, len.to_string())
+        .header("X-Content-Type-Options", "nosniff");
+    if is_head {
+        builder.body(Body::empty()).unwrap()
+    } else {
+        builder.body(Body::from(html)).unwrap()
+    }
 }
 
 fn encode_href(path: &str, is_dir: bool) -> String {

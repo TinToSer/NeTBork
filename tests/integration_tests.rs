@@ -158,6 +158,46 @@ async fn test_http_webdav_and_netboot_endpoints() {
     let xml = pf.text().await.unwrap();
     assert!(xml.contains("hello.bin"));
 
+    // 5b. Standard ASCII HTML directory index: relative hrefs, no emojis, Wget 200 OK, Browser 301
+    let xzm_dir = PathBuf::from(&state.config.read().await.http_files.root_dir).join("xzm");
+    std::fs::create_dir_all(xzm_dir.join("sub")).unwrap();
+    std::fs::write(xzm_dir.join("000-kernel.xzm"), b"KERNEL").unwrap();
+    std::fs::write(xzm_dir.join("001-core.xzm"), b"CORE").unwrap();
+
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let wget_resp = no_redirect
+        .get(format!("{}/xzm", url))
+        .header("User-Agent", "Wget")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wget_resp.status(), 200);
+    let html = wget_resp.text().await.unwrap();
+    assert!(html.contains("<title>Index of /xzm</title>"));
+    assert!(html.contains("<h1>Index of /xzm</h1>"));
+    assert!(html.contains(r#"<a href="../">..</a>"#));
+    assert!(html.contains(r#"<a href="sub/">sub/</a>"#));
+    assert!(html.contains(r#"<a href="000-kernel.xzm">000-kernel.xzm</a>"#));
+    assert!(html.contains(r#"<a href="001-core.xzm">001-core.xzm</a>"#));
+    assert!(!html.contains(r#"href="/xzm/000-kernel.xzm""#));
+    assert!(html.is_ascii(), "HTML directory index should be pure ASCII without emojis");
+    // Each row on its own line for sed/awk/grep scrapers
+    assert!(html.lines().any(|l| l.contains("000-kernel.xzm") && !l.contains("001-core.xzm")));
+
+    // Browser hitting `/xzm` without trailing slash gets 301 -> `/xzm/`
+    let browser_resp = no_redirect
+        .get(format!("{}/xzm", url))
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+        .header("Accept", "text/html,application/xhtml+xml")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(browser_resp.status(), 301);
+    assert_eq!(browser_resp.headers().get("location").unwrap(), "/xzm/");
+
     // 6. Dynamic iPXE menu & WinPE virtual script
     let ipxe = client
         .get(format!("{}/netboot/boot.ipxe", url))
